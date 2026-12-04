@@ -4421,6 +4421,7 @@ function _listarPlanejamentos() {
           <option value="recesso">🟠 Recesso Escolar</option>
           <option value="formacao">🟣 Formação</option>
           <option value="colonia">🔵 Colônia de Férias</option>
+          <option value="adaptacao">🩷 Adaptação Escolar</option>
           <option value="vox_dei">🌊 Vox Dei</option>
           <option value="inicio_bimestre">🟢 Início de Período</option>
           <option value="fim_bimestre">🟤 Fim de Período</option>
@@ -5065,7 +5066,7 @@ window.addEventListener('unhandledrejection', evt => {
 // =====================================================================
 // STORAGE HELPERS
 // =====================================================================
-const APP_VERSION = 'v2.45.4';
+const APP_VERSION = 'v2.46.0';
 // Exibe a versão no header e no drawer
 (function(){
   const els = ['app-version-label','header-version'];
@@ -20458,6 +20459,9 @@ const CAL_TIPOS = {
   comemoracao:     { label: 'Comemoração',         cor: '#0d9488', prioridade: 10 },
   simulado:        { label: 'Simulado',            cor: '#92400e', prioridade: 11 },
   evento:          { label: 'Evento Escolar',      cor: '#059669', prioridade: 12 },
+  // Adaptacao das criancas no inicio do ano: e dia letivo (a crianca esta na
+  // escola), por isso nao entra na lista de dias sem aula.
+  adaptacao:       { label: 'Adaptação Escolar',   cor: '#db2777', prioridade: 13 },
 };
 
 // Divisao padrao do ano letivo (04/02 a 18/12) para cada regime.
