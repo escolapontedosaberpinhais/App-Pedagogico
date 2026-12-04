@@ -2638,7 +2638,8 @@ function _listarPlanejamentos() {
 
   <!-- ALUNOS -->
   <div class="card">
-    <div class="card-title">➕ Novo Aluno</div>
+    <div class="card-title" id="aluno-form-titulo">➕ Novo Aluno</div>
+    <div id="aluno-editando" class="alert alert-info" style="display:none;margin-bottom:12px;"></div>
     <div id="cadastro-msg-turma" class="alert alert-info" style="display:none;margin-bottom:12px;">
       Você está cadastrando alunos somente para sua(s) turma(s).
     </div>
@@ -2657,7 +2658,8 @@ function _listarPlanejamentos() {
       </div>
     </div>
     <div class="btn-row">
-      <button class="btn btn-primary" onclick="addAluno()">➕ Adicionar aluno</button>
+      <button class="btn btn-primary" id="btn-aluno-salvar" onclick="addAluno()">➕ Adicionar aluno</button>
+      <button class="btn btn-secondary" id="btn-aluno-cancelar" onclick="cancelarEdicaoAluno()" style="display:none;">Cancelar</button>
       <button class="btn btn-secondary" id="btn-importar-fd" onclick="importarAlunosFinanceDesk()" style="display:none;">📥 Importar do FinanceDesk</button>
     </div>
   </div>
@@ -2690,6 +2692,11 @@ function _listarPlanejamentos() {
         <span>🏷️ Turmas</span>
         <span id="cad-turmas-count" style="font-size:12px;font-weight:400;color:var(--gray-400);"></span>
       </div>
+      <div id="turma-sem-permissao" class="alert alert-info" style="display:none;margin-bottom:12px;">
+        Turmas são criadas e editadas pela direção. Aqui você consulta as turmas cadastradas.
+      </div>
+      <div id="turma-form-wrap">
+      <div id="turma-editando" class="alert alert-info" style="display:none;margin-bottom:12px;"></div>
       <div class="form-grid">
         <div class="form-group">
           <label>Nome da turma</label>
@@ -2718,9 +2725,11 @@ function _listarPlanejamentos() {
         </div>
       </div>
       <div class="btn-row">
-        <button class="btn btn-primary" onclick="addTurma()">➕ Adicionar turma</button>
+        <button class="btn btn-primary" id="btn-turma-salvar" onclick="addTurma()">➕ Adicionar turma</button>
+        <button class="btn btn-secondary" id="btn-turma-cancelar" onclick="cancelarEdicaoTurma()" style="display:none;">Cancelar</button>
       </div>
       <div class="divider"></div>
+      </div>
       <div id="turmas-list" class="item-list"></div>
     </div>
   </div>
@@ -5066,7 +5075,7 @@ window.addEventListener('unhandledrejection', evt => {
 // =====================================================================
 // STORAGE HELPERS
 // =====================================================================
-const APP_VERSION = 'v2.46.0';
+const APP_VERSION = 'v2.47.0';
 // Exibe a versão no header e no drawer
 (function(){
   const els = ['app-version-label','header-version'];
@@ -8409,12 +8418,68 @@ function contarAlunosTurma(t) {
   return proprios + db.alunos.filter(a => ids.has(String(a.turmaId))).length;
 }
 
+// Quem cria e edita turmas (excluir continua so com a direcao)
+function podeEditarTurmas() {
+  return currentUser?.papel === 'diretor' || currentUser?.papel === 'pedagoga';
+}
+// Quem edita e exclui alunos
+function podeEditarAlunos() {
+  return currentUser?.papel === 'diretor' || currentUser?.papel === 'secretaria';
+}
+
+let _turmaEditandoId = null;
+function editarTurma(id) {
+  if (!podeEditarTurmas()) { showToast('⚠️ Sem permissão.'); return; }
+  const t = db.turmas.find(x => x.id === id);
+  if (!t) return;
+  _turmaEditandoId = id;
+  document.getElementById('turma-nome').value = t.nome || '';
+  document.getElementById('turma-prof').value = t.prof || '';
+  const per = String(t.periodo || 'manhã').toLowerCase();
+  document.getElementById('turma-periodo').value = TURMA_PERIODOS[per] ? per : 'manhã';
+  turmaPeriodoMudou();
+  if (per === 'contraturno') renderTurmasUnifica(t.unifica || []);
+  const av = document.getElementById('turma-editando');
+  av.innerHTML = `✏️ Editando a turma <strong>${escapeHtml(t.nome)}</strong>. Alunos, pareceres e planejamentos continuam ligados a ela.`;
+  av.style.display = '';
+  document.getElementById('btn-turma-salvar').textContent = '💾 Salvar alterações';
+  document.getElementById('btn-turma-cancelar').style.display = '';
+  document.getElementById('turma-nome').focus();
+  document.getElementById('cad-turmas-section')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+function cancelarEdicaoTurma() {
+  _turmaEditandoId = null;
+  const n = document.getElementById('turma-nome'); if (n) n.value = '';
+  const pr = document.getElementById('turma-prof'); if (pr) pr.value = '';
+  const av = document.getElementById('turma-editando'); if (av) { av.style.display = 'none'; av.innerHTML = ''; }
+  const b = document.getElementById('btn-turma-salvar'); if (b) b.textContent = '➕ Adicionar turma';
+  const c = document.getElementById('btn-turma-cancelar'); if (c) c.style.display = 'none';
+  turmaPeriodoMudou();
+}
+
 function addTurma() {
   const nome = document.getElementById('turma-nome').value.trim();
   const prof = document.getElementById('turma-prof').value.trim();
   const periodo = document.getElementById('turma-periodo').value;
   if (!nome) { showToast('⚠️ Informe o nome da turma.'); return; }
-  if (currentUser?.papel !== 'diretor' && currentUser?.papel !== 'pedagoga') { showToast('⚠️ Sem permissão.'); return; }
+  if (!podeEditarTurmas()) { showToast('⚠️ Sem permissão.'); return; }
+  if (db.turmas.some(t => t.id !== _turmaEditandoId && String(t.nome).trim().toLowerCase() === nome.toLowerCase())) {
+    showToast('⚠️ Já existe uma turma com esse nome.'); return;
+  }
+  if (_turmaEditandoId) {
+    const t = db.turmas.find(x => x.id === _turmaEditandoId);
+    if (!t) { cancelarEdicaoTurma(); return; }
+    const antes = { nome: t.nome, prof: t.prof, periodo: t.periodo, unifica: t.unifica };
+    t.nome = nome; t.prof = prof; t.periodo = periodo;
+    if (periodo === 'contraturno') t.unifica = turmasUnificadasSelecionadas().filter(x => x !== t.id);
+    else delete t.unifica;
+    save();
+    logger.audit({ module: 'turma', action: 'update', message: `Turma editada: ${antes.nome} → ${nome}`, before: antes, after: { nome, prof, periodo } });
+    cancelarEdicaoTurma();
+    renderTurmas(); renderAlunos(); populateSelects();
+    showToast('✅ Turma atualizada!');
+    return;
+  }
   const novaTurma = { id: uid(), nome, prof, periodo };
   if (periodo === 'contraturno') novaTurma.unifica = turmasUnificadasSelecionadas();
   db.turmas.push(novaTurma);
@@ -8432,6 +8497,7 @@ function deleteTurma(id) {
   if (!confirm('Excluir turma e todos os alunos vinculados?')) return;
   const turma = db.turmas.find(t => t.id === id);
   const alunosRemovidos = db.alunos.filter(a => a.turmaId === id).length;
+  if (_turmaEditandoId === id) cancelarEdicaoTurma();
   db.turmas = db.turmas.filter(t => t.id !== id);
   db.alunos = db.alunos.filter(a => a.turmaId !== id);
   save();
@@ -8517,6 +8583,11 @@ function renderTurmas() {
   const podeTurmas   = isGestao || isSecretaria;
   if (sec) sec.style.display = podeTurmas ? '' : 'none';
   if (!podeTurmas) return; // professora não vê turmas
+  // Secretaria consulta as turmas; o formulario so aparece para quem pode criar
+  const formWrap = document.getElementById('turma-form-wrap');
+  if (formWrap) formWrap.style.display = podeEditarTurmas() ? '' : 'none';
+  const semPerm = document.getElementById('turma-sem-permissao');
+  if (semPerm) semPerm.style.display = podeEditarTurmas() ? 'none' : '';
   // Atualiza contador no título
   const countEl = document.getElementById('cad-turmas-count');
   if (countEl) countEl.textContent = db.turmas.length + ' turma(s)';
@@ -8527,8 +8598,12 @@ function renderTurmas() {
   const turmasOrdenadas = [...db.turmas].sort((a, b) => ordemTurma(a.nome) - ordemTurma(b.nome));
   el.innerHTML = turmasOrdenadas.map(t => {
     const count = contarAlunosTurma(t);
-    const canEdit = currentUser?.papel === 'diretor' || currentUser?.papel === 'pedagoga';
-    const delBtn = canEdit
+    t = { ...t, nome: escapeHtml(t.nome), prof: escapeHtml(t.prof || '') };
+    // Editar: direcao e pedagoga. Excluir (apaga os alunos junto): so a direcao.
+    const editBtn = podeEditarTurmas()
+      ? `<button class="btn btn-secondary btn-sm" onclick="editarTurma('${t.id}')" title="Editar turma">✏️</button>`
+      : '';
+    const delBtn = currentUser?.papel === 'diretor'
       ? `<button class="btn btn-danger btn-sm" onclick="deleteTurma('${t.id}')" title="Excluir turma">🗑️</button>`
       : '';
     return `<div class="item-card">
@@ -8541,7 +8616,7 @@ function renderTurmas() {
                 t.unifica.map(id => db.turmas.find(x => x.id === id)?.nome).filter(Boolean).map(escapeHtml).join(', ')
               }</span>` : ''}</div>
       </div>
-      <div class="actions">${delBtn}</div>
+      <div class="actions">${editBtn}${delBtn}</div>
     </div>`;
   }).join('');
 }
@@ -8549,12 +8624,61 @@ function renderTurmas() {
 // =====================================================================
 // ALUNOS
 // =====================================================================
+let _alunoEditandoId = null;
+function editarAluno(id) {
+  if (!podeEditarAlunos()) { showToast('⚠️ Sem permissão.'); return; }
+  const a = db.alunos.find(x => x.id === id);
+  if (!a) return;
+  _alunoEditandoId = id;
+  const sel = document.getElementById('aluno-turma');
+  if (sel && a.turmaId && ![...sel.options].some(o => o.value === a.turmaId)) sel.add(new Option('(turma removida)', a.turmaId));
+  if (sel) sel.value = a.turmaId || '';
+  document.getElementById('aluno-nome').value = a.nome || '';
+  document.getElementById('aluno-nasc').value = a.nasc || '';
+  document.getElementById('aluno-form-titulo').textContent = '✏️ Editar Aluno';
+  const av = document.getElementById('aluno-editando');
+  av.innerHTML = `Editando <strong>${escapeHtml(a.nome)}</strong>. Pareceres e marcos já registrados continuam ligados a esta criança.`;
+  av.style.display = '';
+  document.getElementById('btn-aluno-salvar').textContent = '💾 Salvar alterações';
+  document.getElementById('btn-aluno-cancelar').style.display = '';
+  document.getElementById('tab-cadastro')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  document.getElementById('aluno-nome').focus();
+}
+function cancelarEdicaoAluno() {
+  _alunoEditandoId = null;
+  const n = document.getElementById('aluno-nome'); if (n) n.value = '';
+  const d = document.getElementById('aluno-nasc'); if (d) d.value = '';
+  const t = document.getElementById('aluno-form-titulo'); if (t) t.textContent = '➕ Novo Aluno';
+  const av = document.getElementById('aluno-editando'); if (av) { av.style.display = 'none'; av.innerHTML = ''; }
+  const b = document.getElementById('btn-aluno-salvar'); if (b) b.textContent = '➕ Adicionar aluno';
+  const c = document.getElementById('btn-aluno-cancelar'); if (c) c.style.display = 'none';
+}
+
 function addAluno() {
   const turmaId = document.getElementById('aluno-turma').value;
   const nome = document.getElementById('aluno-nome').value.trim();
   const nasc = document.getElementById('aluno-nasc').value;
   if (!turmaId) { showToast('⚠️ Selecione uma turma.'); return; }
   if (!nome) { showToast('⚠️ Informe o nome do aluno.'); return; }
+  if (_alunoEditandoId) {
+    if (!podeEditarAlunos()) { showToast('⚠️ Sem permissão.'); return; }
+    const a = db.alunos.find(x => x.id === _alunoEditandoId);
+    if (!a) { cancelarEdicaoAluno(); return; }
+    if (db.alunos.some(x => x.id !== a.id && x.turmaId === turmaId && x.nome.toLowerCase() === nome.toLowerCase())) {
+      showToast('⚠️ Já existe um aluno com esse nome nessa turma.'); return;
+    }
+    const antes = { nome: a.nome, nasc: a.nasc, turmaId: a.turmaId };
+    a.nome = nome; a.nasc = nasc; a.turmaId = turmaId;
+    // Nome corrigido vale tambem nos pareceres ja feitos (a lista mostra o nome gravado)
+    if (antes.nome !== nome) (db.pareceres || []).forEach(p => { if (p.alunoId === a.id) p.alunoNome = nome; });
+    save();
+    const tn = id => db.turmas.find(t => t.id === id)?.nome || id;
+    logger.audit({ module: 'aluno', action: 'update', message: `Aluno editado: ${antes.nome}${antes.nome !== nome ? ' → ' + nome : ''}`, before: { ...antes, turma: tn(antes.turmaId) }, after: { nome, nasc, turma: tn(turmaId) } });
+    cancelarEdicaoAluno();
+    showToast('✅ Aluno atualizado!');
+    renderAlunos(); renderTurmas(); populateSelects();
+    return;
+  }
   // Professora só pode cadastrar em suas turmas
   if (currentUser?.papel === 'professora') {
     const ids = getUsrTurmaIds(currentUser);
@@ -8576,7 +8700,9 @@ function addAluno() {
 }
 
 function deleteAluno(id) {
+  if (!podeEditarAlunos()) { showToast('⚠️ Sem permissão.'); return; }
   if (!confirm('Excluir este aluno?')) return;
+  if (_alunoEditandoId === id) cancelarEdicaoAluno();
   const aluno = db.alunos.find(a => a.id === id);
   const turmaNome = db.turmas.find(t => t.id === aluno?.turmaId)?.nome || '';
   db.alunos = db.alunos.filter(a => a.id !== id);
@@ -8627,7 +8753,7 @@ function renderAlunos() {
   // Pode excluir alunos: diretor e secretaria
   const canDelete = (turmaId) => {
     if (!currentUser) return false;
-    return currentUser.papel === 'diretor' || currentUser.papel === 'secretaria';
+    return podeEditarAlunos();
   };
 
   let html = '';
@@ -8642,7 +8768,7 @@ function renderAlunos() {
     const nome = turma ? turma.nome : '⚠️ Turma removida (alunos órfãos)';
     const cardBorder = orphan ? 'border:2px dashed #f59e0b;background:#fffbeb;' : '';
     const aviso = orphan && canDelete(turmaId)
-      ? `<div style="font-size:11px;color:#92400e;margin-bottom:6px;">A turma desses alunos foi excluída. Exclua-os e recadastre na turma correta.</div>`
+      ? `<div style="font-size:11px;color:#92400e;margin-bottom:6px;">A turma desses alunos foi excluída. Use ✏️ para mover cada aluno para a turma correta.</div>`
       : '';
     html += `<div class="card" style="margin-bottom:12px;${cardBorder}">
       <div style="font-size:13px;font-weight:700;color:${orphan?'#b45309':'var(--green-dark)'};margin-bottom:6px;">🏷️ ${nome} <span style="font-weight:400;color:var(--gray-400);font-size:12px;">(${byTurma[turmaId].length} aluno${byTurma[turmaId].length !== 1 ? 's' : ''})</span></div>
@@ -8650,11 +8776,11 @@ function renderAlunos() {
     byTurma[turmaId].sort((a,b) => a.nome.localeCompare(b.nome)).forEach(a => {
       const av = a.nome.split(' ').map(w => w[0]).slice(0, 2).join('').toUpperCase();
       const del = canDelete(turmaId)
-        ? `<button style="background:none;border:none;cursor:pointer;color:var(--red);padding:0 2px;font-size:14px;" onclick="deleteAluno('${a.id}')" title="Excluir">✕</button>`
+        ? `<button style="background:none;border:none;cursor:pointer;padding:0 2px;font-size:13px;" onclick="editarAluno('${a.id}')" title="Editar">✏️</button><button style="background:none;border:none;cursor:pointer;color:var(--red);padding:0 2px;font-size:14px;" onclick="deleteAluno('${a.id}')" title="Excluir">✕</button>`
         : '';
       html += `<div class="student-tag">
         <div class="av">${av}</div>
-        ${a.nome}${a.nasc ? `<span style="font-size:10px;color:var(--gray-400);margin-left:2px;">${a.nasc}</span>` : ''}
+        ${escapeHtml(a.nome)}${a.nasc ? `<span style="font-size:10px;color:var(--gray-400);margin-left:2px;">${new Date(a.nasc + 'T12:00:00').toLocaleDateString('pt-BR')}</span>` : ''}
         ${del}
       </div>`;
     });
