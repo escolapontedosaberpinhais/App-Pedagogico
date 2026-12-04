@@ -1,4 +1,4 @@
-const CACHE = 'ponte-saber-v88';
+const CACHE = 'ponte-saber-v89';
 const STATIC = ['/', '/index.html', '/manifest.json', '/icon-192.png', '/icon-512.png'];
 
 self.addEventListener('install', e => {
