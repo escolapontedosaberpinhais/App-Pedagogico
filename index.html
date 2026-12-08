@@ -5075,7 +5075,7 @@ window.addEventListener('unhandledrejection', evt => {
 // =====================================================================
 // STORAGE HELPERS
 // =====================================================================
-const APP_VERSION = 'v2.47.0';
+const APP_VERSION = 'v2.47.1';
 // Exibe a versão no header e no drawer
 (function(){
   const els = ['app-version-label','header-version'];
@@ -6551,6 +6551,19 @@ function profRegenteDaTurma(turmaId) {
   return g.regentes[0] || g.especialistas[0] || null;
 }
 
+// Parecer escrito por uma especialista (Ingles...) e o parecer DAQUELA
+// disciplina: sai com o nome dela, nao com o da regente. Pareceres novos
+// guardam a disciplina; os antigos sao reconhecidos pela autora (criadoPor).
+function parecerAutora(p) {
+  const chave = String(p?.criadoPor || '').trim().toLowerCase();
+  if (!chave) return null;
+  return (db.usuarios || []).find(u => [u.usuario, u.login, u.nome].some(v => v && String(v).trim().toLowerCase() === chave)) || null;
+}
+function parecerDisciplina(p) {
+  if (p && p.disciplina) return String(p.disciplina);
+  return profDisciplina(parecerAutora(p));
+}
+
 function getUsrTurmaIds(u) {
   if (!u) return [];
   if (Array.isArray(u.turmaIds)) return u.turmaIds;
@@ -7700,7 +7713,7 @@ async function atualizarDrivePareceresCorrigidos() {
         const turmaNome = sanitizeName(db.turmas.find(t => t.id === p.turmaId)?.nome || 'Turma');
         let url = null;
         try {
-          url = await uploadToDrive(sanitizeName(`${p.alunoNome} - ${p.periodo}`) + '.txt',
+          url = await uploadToDrive(sanitizeName(`${p.alunoNome} - ${p.periodo}${parecerDisciplina(p) ? ' - ' + parecerDisciplina(p) : ''}`) + '.txt',
             buildParecerTxt(p), emailsDaTurma(p.turmaId, p.profEmail),
             'Escola Ponte do Saber', turmaNome, p.periodo, 'Pareceres');
         } catch (e) { url = null; }
@@ -11417,6 +11430,8 @@ function salvarParecer() {
     profEmail: currentUser?.email || '',
     historico: [{ acao: 'criado', por: currentUser?.nome || 'Professora', em: new Date().toISOString() }],
   };
+  const _disc = profDisciplina(currentUser);
+  if (_disc) { p.disciplina = _disc; p.profNome = currentUser.nome; }
   db.pareceres.unshift(p);
   _parecerPendentes.add(String(p.id));   // só sai daqui quando o servidor confirmar
   save();
@@ -11434,7 +11449,7 @@ function salvarParecer() {
   if (appsScriptUrl) {
     const turma = db.turmas.find(t => t.id === turmaId);
     const turmaNome = sanitizeName(turma ? turma.nome : 'Turma');
-    const filename = sanitizeName(`${aluno.nome} - ${periodo}`) + '.txt';
+    const filename = sanitizeName(`${aluno.nome} - ${periodo}${p.disciplina ? ' - ' + p.disciplina : ''}`) + '.txt';
     const emailsCriacao = emailsDaTurma(turmaId, p.profEmail);
     uploadToDrive(filename, buildParecerTxt(p),
       emailsCriacao,
@@ -11861,7 +11876,7 @@ async function reenviarParecerDrive(id) {
   try {
     const turmaRef = db.turmas.find(t => t.id === p.turmaId);
     const turmaNome = sanitizeName(turmaRef ? turmaRef.nome : 'Turma');
-    const filename = sanitizeName(`${p.alunoNome} - ${p.periodo}`) + '.txt';
+    const filename = sanitizeName(`${p.alunoNome} - ${p.periodo}${parecerDisciplina(p) ? ' - ' + parecerDisciplina(p) : ''}`) + '.txt';
     const emailsReenvio = emailsDaTurma(p.turmaId, p.profEmail);
     const url = await uploadToDrive(filename, buildParecerTxt(p),
       emailsReenvio,
@@ -15836,6 +15851,9 @@ function parCardHtml(p) {
       : p.corrigido
       ? `<span class="badge" style="background:#d1fae5;color:#065f46;font-size:11px;">✅ Aprovado</span>`
       : '';
+    const _discPar = parecerDisciplina(p);
+    const discLabel = _discPar
+      ? `<span class="badge" style="background:#fce7f3;color:#9d174d;font-size:11px;">🌐 ${escapeHtml(_discPar)}</span>` : '';
     const prontoLabel = p.prontoImpressao
       ? `<span class="badge" style="background:#d1fae5;color:#065f46;font-size:11px;">🖨️ Pronto p/ impressão</span>` : '';
     const impressoLabel = p.impresso
@@ -15850,7 +15868,7 @@ function parCardHtml(p) {
         <strong>${p.alunoNome}</strong>
         <span><span class="badge badge-green">${turma ? turma.nome : '—'}</span> &nbsp;${p.periodo}${dataFmtPar ? ` &nbsp;|&nbsp; 📅 ${dataFmtPar}` : ''} &nbsp;|&nbsp; Tom: ${p.tom}</span>
         <span style="font-size:12px;color:var(--gray-400);">💾 Salvo em: ${savedAt}</span>
-        <div style="margin-top:4px;display:flex;gap:4px;flex-wrap:wrap;">${revisaoBadge}${prontoLabel}${impressoLabel}</div>
+        <div style="margin-top:4px;display:flex;gap:4px;flex-wrap:wrap;">${discLabel}${revisaoBadge}${prontoLabel}${impressoLabel}</div>
         <div style="margin-top:4px;font-size:13px;color:var(--gray-600);">${preview}</div>
         ${htmlHistorico(p)}
       </div>
@@ -16011,8 +16029,14 @@ function montarHtmlParecer(p, __corpo) {
   const aluno = db.alunos.find(a => a.id === p.alunoId);
   const nascFmt = aluno?.nasc ? new Date(aluno.nasc + 'T12:00:00').toLocaleDateString('pt-BR') : null;
   // Busca a professora vinculada à turma nos usuários cadastrados
-  const profUsuario = profRegenteDaTurma(p.turmaId);
-  const profNome = profUsuario?.nome || turma?.prof || p.prof || '';
+  // Parecer de especialista (Ingles...): nome dela e a disciplina no titulo.
+  // Parecer regular: a regente da turma.
+  const disciplina = parecerDisciplina(p);
+  const autora = disciplina ? parecerAutora(p) : null;
+  const profUsuario = disciplina ? autora : profRegenteDaTurma(p.turmaId);
+  const profNome = escapeHtml(profUsuario?.nome || (disciplina ? p.profNome : '') || turma?.prof || p.prof || '');
+  const rotuloProf = disciplina ? `Professor(a) de ${escapeHtml(disciplina)}` : 'Professor(a)';
+  const tituloDisc = disciplina ? ` DE ${escapeHtml(disciplina.toUpperCase())}` : '';
 
   return (`<!DOCTYPE html>
 <html lang="pt-BR">
@@ -16125,19 +16149,19 @@ function montarHtmlParecer(p, __corpo) {
   </div>
 
   <div class="cab">
-    <p>Professor(a): ${profNome || '_______________________________'}</p>
+    <p>${rotuloProf}: ${profNome || '_______________________________'}</p>
     <p>Aluno(a): ${p.alunoNome}</p>
     <p>Turma: ${turma ? turma.nome : '—'}</p>
     <p>Data: <span id="par-data-display">${dataImpressao}</span></p>
   </div>
 
-  <h1 class="titulo">PARECER DESCRITIVO — ${(p.periodo || '').toUpperCase()}</h1>
+  <h1 class="titulo">PARECER DESCRITIVO${tituloDisc} — ${(p.periodo || '').toUpperCase()}</h1>
 
   <div class="corpo">${formatarParecerHtml(__corpo != null ? __corpo : (p.texto || ''), `
   <div class="assinaturas">
     <div class="assina">
       <div class="linha"></div>
-      Professor(a)
+      ${rotuloProf}
     </div>
     <div class="assina">
       <div class="linha"></div>
@@ -19010,7 +19034,7 @@ async function _executarGeracaoDocs(faltam) {
       passo(feito + 1, total, p.alunoNome || 'parecer');
       const turmaNome = sanitizeName(db.turmas.find(t => t.id === p.turmaId)?.nome || 'Turma');
       const url = await uploadToDrive(
-        sanitizeName(`${p.alunoNome} - ${p.periodo}`) + '.txt',
+        sanitizeName(`${p.alunoNome} - ${p.periodo}${parecerDisciplina(p) ? ' - ' + parecerDisciplina(p) : ''}`) + '.txt',
         buildParecerTxt(p), emailsDaTurma(p.turmaId, p.profEmail),
         'Escola Ponte do Saber', turmaNome, p.periodo, 'Pareceres');
       if (url) { const a = db.pareceres.find(x => x.id === p.id); if (a) a.docUrl = url; }
@@ -19314,7 +19338,8 @@ function buildParecerTxt(p) {
     : p.data
       ? new Date(p.data + 'T12:00:00').toLocaleDateString('pt-BR')
       : new Date(p.criadoEm).toLocaleDateString('pt-BR');
-  return `PARECER DESCRITIVO — ESCOLA PONTE DO SABER\n${'='.repeat(50)}\n`
+  const disc = parecerDisciplina(p);
+  return `PARECER DESCRITIVO${disc ? ' DE ' + disc.toUpperCase() : ''} — ESCOLA PONTE DO SABER\n${'='.repeat(50)}\n`
     + `Aluno(a): ${p.alunoNome}\nTurma: ${turma ? turma.nome : '—'}\nPeríodo: ${p.periodo}\nData: ${dataDoc}\nTom: ${p.tom}\n\n`
     + p.texto + '\n';
 }
