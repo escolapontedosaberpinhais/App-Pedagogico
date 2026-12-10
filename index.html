@@ -3510,7 +3510,7 @@ function _listarPlanejamentos() {
       </div>
       <div class="form-group">
         <label>Ano letivo</label>
-        <input type="text" id="rotina-ano" placeholder="2026" maxlength="4" style="max-width:120px;" />
+        <input type="text" id="rotina-ano" placeholder="2026" maxlength="4" inputmode="numeric" onchange="rotinaAnoMudou()" style="max-width:120px;" />
       </div>
     </div>
   </div>
@@ -5075,7 +5075,7 @@ window.addEventListener('unhandledrejection', evt => {
 // =====================================================================
 // STORAGE HELPERS
 // =====================================================================
-const APP_VERSION = 'v2.47.1';
+const APP_VERSION = 'v2.47.2';
 // Exibe a versão no header e no drawer
 (function(){
   const els = ['app-version-label','header-version'];
@@ -17229,7 +17229,7 @@ function renderRotina() {
 
   // Preencher ano com ano atual se vazio
   const anoEl = document.getElementById('rotina-ano');
-  if (anoEl && !anoEl.value) anoEl.value = new Date().getFullYear();
+  if (anoEl && !anoEl.value) anoEl.value = _anoPadraoRotina(_getTipoRotina());
 
   // Se já havia turma selecionada, carrega
   if (prevVal) carregarRotina();
@@ -17238,6 +17238,38 @@ function renderRotina() {
     document.getElementById('rotina-linhas').innerHTML = '';
     const btnImp = document.getElementById('btn-imprimir-rotina');
     if (btnImp) btnImp.style.display = 'none';
+  }
+}
+
+// Colonia de ferias acontece nas ferias de janeiro (e de julho): a partir de
+// agosto, uma colonia nova ja e a do ano seguinte. Os demais tipos seguem o ano atual.
+function _anoPadraoRotina(tipo) {
+  const hoje = new Date();
+  const ano = hoje.getFullYear();
+  return String(tipo === 'colonia' && hoje.getMonth() >= 7 ? ano + 1 : ano);
+}
+function _anoValidoRotina(v) {
+  const a = String(v || '').trim();
+  return /^\d{4}$/.test(a) ? a : '';
+}
+// Trocar o ano na tela vale na hora: a gestao grava na rotina ja salva; para
+// os demais perfis vale para a impressao.
+function rotinaAnoMudou() {
+  const el = document.getElementById('rotina-ano');
+  const ano = _anoValidoRotina(el?.value);
+  if (!ano) { if (el && el.value) showToast('⚠️ Informe o ano com 4 dígitos (ex.: 2027).'); return; }
+  const turmaId = document.getElementById('rotina-turma-sel')?.value;
+  const tipo = _getTipoRotina();
+  const rotina = turmaId ? db.rotinas.find(r => r.turmaId === turmaId && (r.tipo || 'diaria') === tipo) : null;
+  const isGestaoRot = currentUser?.papel === 'diretor' || currentUser?.papel === 'pedagoga';
+  if (rotina && isGestaoRot && rotina.ano !== ano) {
+    rotina.ano = ano;
+    save();
+    LS.set('ps_rotinas', db.rotinas);
+    FSREF('rotinas').set({ data: db.rotinas })
+      .catch(e => logger.error({ module: 'rotina', action: 'save', message: 'Erro ao salvar ano da rotina', error: e }));
+    _renderRotinaView(turmaId, tipo, rotina);
+    showToast('✅ Ano da rotina atualizado para ' + ano + '.');
   }
 }
 
@@ -17253,7 +17285,7 @@ function carregarRotina() {
 
   // Preenche ano letivo
   const anoEl = document.getElementById('rotina-ano');
-  if (anoEl) anoEl.value = rotina?.ano || new Date().getFullYear();
+  if (anoEl) anoEl.value = rotina?.ano || _anoPadraoRotina(tipo);
 
   // Monta linhas no editor (gestão)
   if (isGestaoRot) {
@@ -17451,7 +17483,7 @@ function salvarRotina() {
   const turmaId = document.getElementById('rotina-turma-sel')?.value;
   if (!turmaId) { showToast('⚠️ Selecione uma turma.'); return; }
   const tipo = _getTipoRotina();
-  const ano  = document.getElementById('rotina-ano')?.value || String(new Date().getFullYear());
+  const ano  = _anoValidoRotina(document.getElementById('rotina-ano')?.value) || _anoPadraoRotina(_getTipoRotina());
   const itens = _coletarItensEditor()
     .map(i => ({ id: uid(), inicio: i.inicio.trim(), fim: i.fim.trim(), atividade: i.atividade.trim() }))
     .filter(i => i.inicio || i.fim || i.atividade);
@@ -17564,6 +17596,9 @@ function imprimirRotina() {
   const turma   = db.turmas.find(t => t.id === turmaId);
   if (!rotina?.itens?.length) { showToast('⚠️ Nenhuma rotina para imprimir.'); return; }
   const tipoLabel = _labelTipoRotina(tipo);
+  // Ano que esta na tela (o que a pessoa conferiu) manda na impressao
+  const anoImp = _anoValidoRotina(document.getElementById('rotina-ano')?.value) || rotina.ano || _anoPadraoRotina(tipo);
+  const rotuloAno = tipo === 'colonia' ? `Ano ${anoImp}` : `Ano Letivo ${anoImp}`;
 
   const fmtFaixaImp = i => {
     const ini = i.inicio || (i.horario ? _parseHorarioAntigo(i.horario).inicio : '');
@@ -17661,7 +17696,7 @@ function imprimirRotina() {
     <div class="hdr-text">
       <div class="hdr-escola">Escola Ponte do Saber &mdash; Pinhais / PR</div>
       <div class="hdr-turma">${turma?.nome || 'Turma'}</div>
-      <div class="hdr-ano">Ano Letivo ${rotina.ano || new Date().getFullYear()}</div>
+      <div class="hdr-ano">${rotuloAno}</div>
       <div class="hdr-badge">${tipoIcon}&nbsp;${tipoLabel}</div>
     </div>
   </div>
