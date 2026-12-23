@@ -2373,9 +2373,11 @@ function _listarPlanejamentos() {
 
   <!-- FINANCEDESK -->
   <div class="card" id="card-financedesk">
-    <div class="card-title">🔗 FinanceDesk — Importar Alunos</div>
+    <div class="card-title">🔗 FinanceDesk — Base única</div>
     <div class="alert alert-info" style="margin-bottom:14px;">
-      Sincronize alunos cadastrados no FinanceDesk automaticamente, sem precisar cadastrar nos dois sistemas.
+      Alunos, responsáveis, turmas e profissionais são cadastrados no <strong>FinanceDesk</strong> e vêm para cá.
+      O <strong>calendário escolar</strong> é feito aqui e vai para o financeiro (a partir de 2027).
+      Os registros ficam ligados pelo código do financeiro; nada é apagado automaticamente.
     </div>
     <div class="config-row">
       <input type="password" id="financedesk-key" placeholder="Chave de API do FinanceDesk (X-API-Key)" />
@@ -2383,6 +2385,11 @@ function _listarPlanejamentos() {
       <button class="btn btn-secondary" onclick="toggleFdKeyVisibility()">👁️ Mostrar</button>
     </div>
     <div id="financedesk-status" style="margin-top:10px;font-size:13px;"></div>
+    <div class="btn-row" style="margin-top:12px;">
+      <button class="btn btn-secondary" onclick="fdPrevisualizarSincronizacao()">🔄 Sincronizar turmas e profissionais</button>
+      <button class="btn btn-secondary" onclick="importarAlunosFinanceDesk()">📥 Importar alunos agora</button>
+    </div>
+    <div id="fd-sync-plano" style="font-size:13px;"></div>
   </div>
 
   <!-- USUÁRIOS (só pedagoga vê) -->
@@ -5075,7 +5082,7 @@ window.addEventListener('unhandledrejection', evt => {
 // =====================================================================
 // STORAGE HELPERS
 // =====================================================================
-const APP_VERSION = 'v2.47.2';
+const APP_VERSION = 'v2.48.0';
 // Exibe a versão no header e no drawer
 (function(){
   const els = ['app-version-label','header-version'];
@@ -18775,61 +18782,330 @@ function toggleFdKeyVisibility() {
   if (el) el.type = el.type === 'password' ? 'text' : 'password';
 }
 
-async function importarAlunosFinanceDesk(desde) {
-  const manual = !desde;
+// ── Integração FinanceDesk (base única) ──────────────────────────────────
+// Fontes: alunos, turmas e funcionários vêm do FinanceDesk; o calendário
+// escolar sai daqui. Os registros são ligados pelo id do financeiro (fdId),
+// nunca só pelo nome. Nada é apagado automaticamente.
+async function fdFetch(recurso, { params = {}, method = 'GET', body } = {}) {
+  if (!financeDeskApiKey) throw new Error('Configure a chave do FinanceDesk em Configurações.');
+  const qs = new URLSearchParams({ recurso });
+  Object.entries(params).forEach(([k, v]) => { if (v != null && v !== '') qs.set(k, String(v)); });
+  const init = { method, headers: { 'X-API-Key': financeDeskApiKey } };
+  if (body !== undefined) { init.headers['Content-Type'] = 'application/json'; init.body = JSON.stringify(body); }
+  const resp = await fetch(`${FINANCEDESK_PROXY_URL}?${qs.toString()}`, init);
+  let data = null;
+  try { data = await resp.json(); } catch (e) { data = null; }
+  if (!resp.ok) {
+    const msg = (data && (data.erro || data.error)) || `HTTP ${resp.status}`;
+    const err = new Error(resp.status === 429 ? 'Muitas consultas ao financeiro; tente de novo em instantes.' : msg);
+    err.status = resp.status;
+    throw err;
+  }
+  return data;
+}
+
+const _fdNorm = s => (s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/\s+/g, ' ').trim();
+const _fdNormTurma = s => _fdNorm(s)
+  .replace(/\bviii\b/g,'8').replace(/\bvii\b/g,'7').replace(/\bvi\b/g,'6')
+  .replace(/\biv\b/g,'4').replace(/\bix\b/g,'9').replace(/\biii\b/g,'3')
+  .replace(/\bii\b/g,'2').replace(/\bv\b/g,'5').replace(/\bi\b/g,'1')
+  .replace(/\bx\b/g,'10');
+
+// Turma do app correspondente a uma turma do financeiro: pelo vínculo, ou
+// pelo mesmo nome (Infantil III = Infantil 3) quando ainda não há vínculo.
+function fdTurmaLocal(fdTurmaId, fdTurmaNome) {
+  if (fdTurmaId) {
+    const v = db.turmas.find(t => t.fdId === fdTurmaId);
+    if (v) return v;
+  }
+  const n = _fdNormTurma(fdTurmaNome);
+  if (!n) return null;
+  return db.turmas.find(t => !t.fdId && _fdNormTurma(t.nome) === n)
+    || db.turmas.find(t => _fdNormTurma(t.nome) === n) || null;
+}
+
+// Alunos: carga completa (manual, todas as páginas) ou incremental pelo
+// atualizado_em do financeiro (automática). Atualiza por id; aluno que já
+// existia aqui com o mesmo nome na mesma turma é vinculado, não duplicado.
+async function importarAlunosFinanceDesk(modo) {
+  const manual = modo !== 'auto';
   if (!financeDeskApiKey) {
     if (manual) showToast('⚠️ Configure a chave de API do FinanceDesk em Configurações.');
     return;
   }
   if (manual) showToast('📥 Buscando alunos do FinanceDesk…');
   try {
-    const url = desde
-      ? `${FINANCEDESK_PROXY_URL}?desde=${encodeURIComponent(desde)}`
-      : FINANCEDESK_PROXY_URL;
-    const resp = await fetch(url, { headers: { 'X-API-Key': financeDeskApiKey } });
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    const data = await resp.json();
-    const alunos = Array.isArray(data) ? data : (data.alunos || []);
-
-    const norm = s => (s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
-    const normTurma = s => norm(s)
-      .replace(/\bviii\b/g,'8').replace(/\bvii\b/g,'7').replace(/\bvi\b/g,'6')
-      .replace(/\biv\b/g,'4').replace(/\bix\b/g,'9').replace(/\biii\b/g,'3')
-      .replace(/\bii\b/g,'2').replace(/\bv\b/g,'5').replace(/\bi\b/g,'1')
-      .replace(/\bx\b/g,'10');
-    let adicionados = 0, duplicados = 0, semTurma = 0;
-
-    for (const a of alunos) {
-      if (a.ativo === false) continue;
-      const turmaNomeFD = a.turmas?.nome || a.turma || '';
-      const nFD = normTurma(turmaNomeFD);
-      const turma = db.turmas.find(t => normTurma(t.nome) === nFD)
-        || db.turmas.find(t => normTurma(t.nome).includes(nFD) || nFD.includes(normTurma(t.nome)));
+    const cursor = manual ? '' : (localStorage.getItem('ps_fd_alunos_cursor') || '');
+    const limite = 500;
+    let pagina = 1, todos = [];
+    while (pagina <= 40) {
+      const params = { limite, pagina };
+      if (cursor) params.atualizado_desde = cursor;
+      const data = await fdFetch('alunos', { params });
+      const lote = Array.isArray(data) ? data : (data.alunos || []);
+      todos = todos.concat(lote);
+      if (lote.length < limite) break;
+      pagina++;
+    }
+    let adicionados = 0, atualizados = 0, vinculados = 0, semTurma = 0, maiorCursor = cursor;
+    for (const a of todos) {
+      if (a.atualizado_em && (!maiorCursor || a.atualizado_em > maiorCursor)) maiorCursor = a.atualizado_em;
+      if (a.ativo === false) continue;   // inativo no financeiro: não entra (e nada é apagado aqui)
+      const turma = fdTurmaLocal(a.turma_id, a.turmas?.nome || a.turma || '');
+      let local = a.id ? db.alunos.find(x => x.fdId === a.id) : null;
+      if (!local && turma) local = db.alunos.find(x => !x.fdId && x.turmaId === turma.id && _fdNorm(x.nome) === _fdNorm(a.nome));
+      if (local) {
+        const novo = { nome: a.nome || local.nome, nasc: a.data_nascimento || local.nasc || '', turmaId: turma ? turma.id : local.turmaId };
+        const mudou = !local.fdId || local.nome !== novo.nome || (local.nasc || '') !== novo.nasc || local.turmaId !== novo.turmaId;
+        if (!local.fdId) { local.fdId = a.id; vinculados++; }
+        else if (mudou) atualizados++;
+        if (local.nome !== novo.nome) (db.pareceres || []).forEach(p => { if (p.alunoId === local.id) p.alunoNome = novo.nome; });
+        Object.assign(local, novo);
+        continue;
+      }
       if (!turma) { semTurma++; continue; }
-      const jaExiste = db.alunos.some(x => x.turmaId === turma.id && norm(x.nome) === norm(a.nome));
-      if (jaExiste) { duplicados++; continue; }
-      db.alunos.push({ id: uid(), turmaId: turma.id, nome: a.nome, nasc: a.data_nascimento || '' });
+      db.alunos.push({ id: uid(), fdId: a.id || '', turmaId: turma.id, nome: a.nome, nasc: a.data_nascimento || '' });
       adicionados++;
     }
-
-    if (adicionados > 0) { save(); renderAlunos(); }
-
-    const agora = Date.now();
-    localStorage.setItem('ps_fd_last_sync', String(agora));
+    if (adicionados || atualizados || vinculados) { save(); renderAlunos(); renderTurmas(); populateSelects(); }
+    if (maiorCursor) localStorage.setItem('ps_fd_alunos_cursor', maiorCursor);
+    localStorage.setItem('ps_fd_last_sync', String(Date.now()));
     atualizarStatusFdSync();
-
     if (manual) {
       const partes = [];
       if (adicionados) partes.push(`✅ ${adicionados} aluno(s) importado(s)`);
-      if (duplicados) partes.push(`${duplicados} já cadastrado(s)`);
-      if (semTurma) partes.push(`${semTurma} sem turma correspondente no app`);
-      showToast(partes.length ? partes.join(' · ') : '✅ Nenhum aluno novo encontrado.');
-    } else if (adicionados > 0) {
-      showToast(`🔄 FinanceDesk: ${adicionados} novo(s) aluno(s) importado(s)`);
+      if (atualizados) partes.push(`${atualizados} atualizado(s)`);
+      if (vinculados) partes.push(`${vinculados} vinculado(s) ao financeiro`);
+      if (semTurma) partes.push(`${semTurma} sem turma correspondente no app (sincronize as turmas em Configurações)`);
+      showToast(partes.length ? partes.join(' · ') : '✅ Nenhuma novidade no FinanceDesk.', 7000);
+    } else if (adicionados || atualizados) {
+      showToast(`🔄 FinanceDesk: ${adicionados} novo(s) e ${atualizados} atualizado(s)`);
     }
   } catch (e) {
     if (manual) showToast('❌ Erro ao buscar alunos: ' + e.message);
     logger.error({ module: 'financedesk', action: 'import', message: 'Erro ao importar alunos', error: e });
+  }
+}
+
+// ── Turmas e profissionais: prévia antes de aplicar ──────────────────────
+let _fdPlano = null;
+
+function fdMontarPlano(fdTurmas, fdFuncs) {
+  const plano = { turmas: [], funcionarios: [], semUsuario: [], inativos: [], turmasSumidas: [] };
+  const usadas = new Set();
+  fdTurmas.forEach(ft => {
+    let t = db.turmas.find(x => x.fdId === ft.id);
+    let acao = 'atualizar';
+    if (!t) {
+      const n = _fdNormTurma(ft.nome);
+      t = db.turmas.find(x => !x.fdId && !usadas.has(x.id) && _fdNormTurma(x.nome) === n);
+      acao = t ? 'vincular' : 'criar';
+    }
+    if (t) usadas.add(t.id);
+    plano.turmas.push({ acao, fd: ft, localId: t ? t.id : null, localNome: t ? t.nome : '' });
+  });
+  const idsFd = new Set(fdTurmas.map(t => t.id));
+  db.turmas.filter(t => t.fdId && !idsFd.has(t.fdId)).forEach(t => plano.turmasSumidas.push(t.nome));
+
+  // fdId da turma -> id local, já contando as que serão criadas/vinculadas
+  const mapaTurma = {};
+  plano.turmas.forEach(p => { mapaTurma[p.fd.id] = p.localId || ('novo:' + p.fd.id); });
+
+  const usuariosUsados = new Set();
+  fdFuncs.forEach(f => {
+    let u = (db.usuarios || []).find(x => x.fdFuncId === f.id);
+    let como = 'vínculo';
+    if (!u && f.email) { u = db.usuarios.find(x => !x.fdFuncId && !usuariosUsados.has(x.id) && x.email && x.email.toLowerCase() === String(f.email).toLowerCase()); como = 'e-mail'; }
+    if (!u) { u = db.usuarios.find(x => !x.fdFuncId && !usuariosUsados.has(x.id) && _fdNorm(x.nome) === _fdNorm(f.nome)); como = 'nome'; }
+    if (!u) { if (f.ativo !== false) plano.semUsuario.push(f); return; }
+    usuariosUsados.add(u.id);
+    if (f.ativo === false) plano.inativos.push({ nome: u.nome, login: u.usuario });
+    const turmasFd = (f.turma_ids || []).map(id => mapaTurma[id]).filter(Boolean);
+    plano.funcionarios.push({ fd: f, usuarioId: u.id, usuarioNome: u.nome, como: u.fdFuncId === f.id ? 'vínculo' : como, turmasFd });
+  });
+  return plano;
+}
+
+async function fdPrevisualizarSincronizacao() {
+  if (currentUser?.papel !== 'diretor') { showToast('🔒 Só a direção sincroniza com o financeiro.'); return; }
+  const el = document.getElementById('fd-sync-plano');
+  if (el) el.innerHTML = '<span style="color:var(--gray-500);">⏳ Consultando o FinanceDesk…</span>';
+  try {
+    const [rt, rf] = await Promise.all([fdFetch('turmas'), fdFetch('funcionarios')]);
+    _fdPlano = fdMontarPlano(rt.turmas || [], rf.funcionarios || []);
+    fdRenderPlano();
+  } catch (e) {
+    if (el) el.innerHTML = `<span style="color:var(--red);">❌ ${escapeHtml(e.message)}</span>`;
+    logger.error({ module: 'financedesk', action: 'preview', message: 'Erro ao consultar turmas/funcionários', error: e });
+  }
+}
+
+function fdRenderPlano() {
+  const el = document.getElementById('fd-sync-plano');
+  const p = _fdPlano;
+  if (!el || !p) return;
+  const li = arr => arr.length ? `<ul style="margin:4px 0 10px 18px;padding:0;">${arr.join('')}</ul>` : '<div style="color:var(--gray-400);margin:4px 0 10px;">Nada.</div>';
+  const nomeTurma = id => db.turmas.find(t => t.id === id)?.nome || '';
+  const tTxt = p.turmas.map(x => x.acao === 'criar'
+    ? `<li>➕ Criar a turma <b>${escapeHtml(x.fd.nome)}</b> (vem do financeiro)</li>`
+    : x.acao === 'vincular'
+      ? `<li>🔗 Ligar <b>${escapeHtml(x.localNome)}</b> à turma do financeiro <b>${escapeHtml(x.fd.nome)}</b> (o nome daqui não muda)</li>`
+      : `<li>✔️ ${escapeHtml(x.localNome)} — já ligada</li>`);
+  const fTxt = p.funcionarios.map(x => {
+    const turmas = x.turmasFd.map(id => String(id).startsWith('novo:') ? (p.turmas.find(t => 'novo:' + t.fd.id === id)?.fd.nome || '') : nomeTurma(id)).filter(Boolean);
+    return `<li>${x.como === 'vínculo' ? '✔️' : '🔗'} <b>${escapeHtml(x.usuarioNome)}</b> = ${escapeHtml(x.fd.nome)}${x.fd.cargo ? ' · ' + escapeHtml(x.fd.cargo) : ''}${x.como !== 'vínculo' ? ` <span style="color:var(--gray-500);">(pelo ${x.como})</span>` : ''}${turmas.length ? ` · turmas: ${turmas.map(escapeHtml).join(', ')}` : ''}</li>`;
+  });
+  const semTxt = p.semUsuario.map(f => `<li>${escapeHtml(f.nome)}${f.cargo ? ' · ' + escapeHtml(f.cargo) : ''}${f.email ? ' · ' + escapeHtml(f.email) : ''}</li>`);
+  const inaTxt = p.inativos.map(u => `<li>${escapeHtml(u.nome)} (login ${escapeHtml(u.login || '')})</li>`);
+  const sumTxt = p.turmasSumidas.map(n => `<li>${escapeHtml(n)}</li>`);
+  el.innerHTML = `
+    <div style="border:1px solid var(--gray-200);border-radius:10px;padding:12px 14px;margin-top:10px;font-size:13px;">
+      <strong>🏷️ Turmas</strong>${li(tTxt)}
+      <strong>👩‍🏫 Profissionais com usuário no app</strong>${li(fTxt)}
+      ${p.semUsuario.length ? `<strong>🆕 No financeiro, sem usuário aqui</strong> <span style="color:var(--gray-500);">(crie em Usuários, se precisarem entrar no app)</span>${li(semTxt)}` : ''}
+      ${p.inativos.length ? `<strong>⚠️ Inativos no financeiro</strong> <span style="color:var(--gray-500);">(o acesso continua; avalie excluir em Usuários)</span>${li(inaTxt)}` : ''}
+      ${p.turmasSumidas.length ? `<strong>⚠️ Não existem mais no financeiro</strong> <span style="color:var(--gray-500);">(continuam aqui; nada é apagado)</span>${li(sumTxt)}` : ''}
+      <div style="font-size:12px;color:var(--gray-500);margin:4px 0 10px;">As turmas da professora passam a seguir o financeiro; turmas que só existem aqui (ex.: contraturno) são mantidas. Quem não tem turma no financeiro fica como está.</div>
+      <div class="btn-row" style="margin:0;">
+        <button class="btn btn-primary" onclick="fdAplicarSincronizacao()">✅ Aplicar</button>
+        <button class="btn btn-secondary" onclick="_fdPlano=null;document.getElementById('fd-sync-plano').innerHTML=''">Cancelar</button>
+      </div>
+    </div>`;
+}
+
+function fdAplicarSincronizacao() {
+  if (currentUser?.papel !== 'diretor') { showToast('🔒 Só a direção sincroniza com o financeiro.'); return; }
+  const p = _fdPlano;
+  if (!p) return;
+  const novoId = {};
+  let criadas = 0, ligadas = 0, profs = 0;
+  p.turmas.forEach(x => {
+    if (x.acao === 'criar') {
+      const t = { id: uid(), nome: x.fd.nome, prof: '', periodo: 'integral', fdId: x.fd.id };
+      if (x.fd.capacidade != null) t.capacidade = x.fd.capacidade;
+      db.turmas.push(t); novoId['novo:' + x.fd.id] = t.id; criadas++;
+    } else {
+      const t = db.turmas.find(y => y.id === x.localId);
+      if (!t) return;
+      if (!t.fdId) ligadas++;
+      t.fdId = x.fd.id; t.fdNome = x.fd.nome;
+      if (x.fd.capacidade != null) t.capacidade = x.fd.capacidade;
+    }
+  });
+  const fdTurmaIds = new Set(db.turmas.filter(t => t.fdId).map(t => t.id));
+  p.funcionarios.forEach(x => {
+    const u = db.usuarios.find(y => y.id === x.usuarioId);
+    if (!u) return;
+    u.fdFuncId = x.fd.id;
+    if (x.fd.cargo) u.fdCargo = x.fd.cargo;
+    const turmas = x.turmasFd.map(id => novoId[id] || id).filter(id => db.turmas.some(t => t.id === id));
+    if (u.papel === 'professora' && turmas.length) {
+      const soDaqui = getUsrTurmaIds(u).filter(id => !fdTurmaIds.has(id));
+      u.turmaIds = [...new Set([...soDaqui, ...turmas])];
+      delete u.turmaId;
+    }
+    profs++;
+  });
+  save();
+  logger.audit({ module: 'financedesk', action: 'sync-turmas-funcionarios', message: `FinanceDesk: ${criadas} turma(s) criada(s), ${ligadas} ligada(s), ${profs} profissional(is) vinculado(s)` });
+  localStorage.setItem('ps_fd_cadastro_sync', String(Date.now()));
+  _fdPlano = null;
+  const el = document.getElementById('fd-sync-plano');
+  if (el) el.innerHTML = `<span style="color:var(--green);">✅ Pronto: ${criadas} turma(s) criada(s), ${ligadas} ligada(s), ${profs} profissional(is) vinculado(s).</span>`;
+  renderTurmas(); renderAlunos(); renderUsuarios(); populateSelects();
+  showToast('✅ Turmas e profissionais sincronizados com o financeiro.');
+}
+
+// ── Calendário: o app é a fonte; o financeiro recebe ─────────────────────
+// 2026 não é enviado: o financeiro já usou o calendário deste ano em
+// relatórios (bolsa-creche, vale-transporte, bolsa auxílio).
+const FD_CAL_ANO_MINIMO = 2027;
+const FD_TIPO_RECESSO = { recesso: 'recesso', colonia: 'colonia', formacao: 'formacao' };
+
+function fdCalendarioPayload() {
+  const cal = db.calendarioEscolar;
+  if (!cal) return null;
+  const ano = Number(cal.ano);
+  const ini = `${ano}-01-01`, fim = `${ano}-12-31`;
+  const dentro = d => d && d >= ini && d <= fim;
+  const feriados = [], recessos = [];
+  const vistos = new Set();
+  (cal.eventos || []).forEach(ev => {
+    if (ev.tipo === 'feriado') {
+      const datas = ev.data ? [ev.data] : _calDatasDoEvento(ev);
+      datas.filter(dentro).forEach(d => {
+        const k = d + '|' + ev.descricao;
+        if (vistos.has(k)) return; vistos.add(k);
+        feriados.push({ data: d, descricao: String(ev.descricao || 'Feriado').slice(0, 200) });
+      });
+    } else if (FD_TIPO_RECESSO[ev.tipo]) {
+      let a = ev.data || ev.dataInicio, b = ev.data || ev.dataFim;
+      if (!a || !b) return;
+      if (a < ini) a = ini;
+      if (b > fim) b = fim;
+      if (a > b) return;
+      recessos.push({ inicio: a, fim: b, descricao: String(ev.descricao || CAL_TIPOS[ev.tipo]?.label || '').slice(0, 200), tipo: FD_TIPO_RECESSO[ev.tipo] });
+    }
+  });
+  feriados.sort((x, y) => x.data.localeCompare(y.data));
+  recessos.sort((x, y) => x.inicio.localeCompare(y.inicio));
+  const periodos = (cal.bimestres || [])
+    .filter(b => dentro(b.inicio) && dentro(b.fim))
+    .map((b, i) => ({ num: Number(b.num) || i + 1, label: b.label || `${i + 1}º período`, inicio: b.inicio, fim: b.fim }));
+  const diasLetivos = (cal.bimestres || []).reduce((s, b) => s + _calDiasLetivosCount(b), 0);
+  return { ano, feriados, recessos, periodos, diasLetivos };
+}
+
+function fdCalStatus() {
+  try { return JSON.parse(localStorage.getItem('ps_fd_cal_sync') || 'null'); } catch (e) { return null; }
+}
+function fdCalStatusHtml() {
+  if (!financeDeskApiKey || !db.calendarioEscolar) return '';
+  const ano = Number(db.calendarioEscolar.ano);
+  if (ano < FD_CAL_ANO_MINIMO) return `<div class="fd-cal-status" style="font-size:12.5px;color:var(--gray-500);margin-top:10px;">🔗 Financeiro: o calendário de ${ano} não é enviado (o financeiro já usa o de ${ano} em relatórios). A partir de ${FD_CAL_ANO_MINIMO}, cada alteração vai sozinha.</div>`;
+  const st = fdCalStatus();
+  const quando = st && st.ano === ano ? new Date(st.em).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : '';
+  const linha = !st || st.ano !== ano
+    ? `ainda não enviado`
+    : st.ok ? `✅ enviado em ${quando}` : `<span style="color:var(--red);">❌ falhou em ${quando}: ${escapeHtml(st.erro || '')}</span>`;
+  const btn = calPodeEditar() ? ` <button class="btn btn-secondary btn-sm" style="margin-left:6px;" onclick="fdEnviarCalendario(true)">📤 Enviar agora</button>` : '';
+  return `<div class="fd-cal-status" style="font-size:12.5px;color:var(--gray-600);margin-top:10px;">🔗 Financeiro (calendário ${ano}): ${linha}${btn}</div>`;
+}
+
+let _fdCalTimer = null;
+function fdAgendarEnvioCalendario() {
+  if (!financeDeskApiKey || !db.calendarioEscolar) return;
+  if (Number(db.calendarioEscolar.ano) < FD_CAL_ANO_MINIMO) return;
+  clearTimeout(_fdCalTimer);
+  _fdCalTimer = setTimeout(() => fdEnviarCalendario(false), 2500);
+}
+
+async function fdEnviarCalendario(manual) {
+  if (!calPodeEditar()) { if (manual) showToast('🔒 Seu perfil não pode editar o calendário.'); return; }
+  const payload = fdCalendarioPayload();
+  if (!payload) return;
+  if (payload.ano < FD_CAL_ANO_MINIMO) { if (manual) showToast(`ℹ️ O calendário de ${payload.ano} não é enviado ao financeiro.`); return; }
+  if (!payload.feriados.length && !payload.recessos.length) {
+    if (manual) showToast('⚠️ Cadastre ao menos um feriado ou recesso antes de enviar ao financeiro.');
+    return;
+  }
+  const marcar = (ok, erro) => {
+    localStorage.setItem('ps_fd_cal_sync', JSON.stringify({ ano: payload.ano, em: Date.now(), ok, erro: erro || '' }));
+    document.querySelectorAll('.fd-cal-status').forEach(el => { el.outerHTML = fdCalStatusHtml(); });
+  };
+  try {
+    let tentativa = 0;
+    for (;;) {
+      try { await fdFetch('calendario', { method: 'PUT', body: payload }); break; }
+      catch (e) { if (e.status === 409 && ++tentativa < 3) { await new Promise(r => setTimeout(r, 1500)); continue; } throw e; }
+    }
+    marcar(true);
+    logger.audit({ module: 'financedesk', action: 'calendario-put', message: `Calendário ${payload.ano} enviado ao FinanceDesk (${payload.feriados.length} feriados, ${payload.recessos.length} recessos)` });
+    if (manual) showToast(`✅ Calendário ${payload.ano} enviado ao financeiro.`);
+  } catch (e) {
+    marcar(false, e.message);
+    logger.error({ module: 'financedesk', action: 'calendario-put', message: 'Erro ao enviar calendário', error: e });
+    showToast('⚠️ Calendário salvo aqui, mas não chegou ao financeiro: ' + e.message, 7000);
   }
 }
 
@@ -18851,11 +19127,14 @@ async function autoSyncFinanceDesk() {
   if (!financeDeskApiKey) return;
   if (sessionStorage.getItem('ps_fd_sync_done')) return;
   sessionStorage.setItem('ps_fd_sync_done', '1');
-  const lastSync = parseInt(localStorage.getItem('ps_fd_last_sync') || '0', 10);
-  const desde = lastSync
-    ? new Date(lastSync).toISOString()
-    : new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
-  await importarAlunosFinanceDesk(desde);
+  // Incremental pelo atualizado_em; 1 vez por semana faz a carga completa
+  // (aluno excluído no financeiro não aparece no incremental).
+  const ultimaCompleta = parseInt(localStorage.getItem('ps_fd_alunos_completa') || '0', 10);
+  if (!localStorage.getItem('ps_fd_alunos_cursor') || Date.now() - ultimaCompleta > 7 * 24 * 60 * 60 * 1000) {
+    localStorage.removeItem('ps_fd_alunos_cursor');
+    localStorage.setItem('ps_fd_alunos_completa', String(Date.now()));
+  }
+  await importarAlunosFinanceDesk('auto');
 }
 
 async function testarConexao() {
@@ -20720,6 +20999,7 @@ function calRedividirPorRegime() {
         .concat(_calEventosDosPeriodos(periodos));
       _calendarioEscolarCarregado = true;
       save();
+  fdAgendarEnvioCalendario();
       renderCalendario();
       calAbrirBimestres();
       showToast(`✅ Calendário redividido em ${r.qtd} ${r.plural.toLowerCase()}.`);
@@ -20785,6 +21065,7 @@ function calCriarParaAno(ano) {
   db.calendarioEscolar = _calDefaultData(anual);
   _calendarioEscolarCarregado = true;
   save();
+  fdAgendarEnvioCalendario();
   renderCalendario();
   showToast(`✅ Calendário ${anual} criado!`);
 }
@@ -21058,7 +21339,7 @@ function renderCalendario() {
         </ul>
         ${calPodeEditar() ? `<button class="btn btn-primary btn-sm" onclick="calAjustarPeriodosAoCalendario()">🔄 Usar as datas do calendário</button>` : ''}
       </div>` : '';
-    bimDiv.innerHTML = avisoDiverg + `
+    bimDiv.innerHTML = avisoDiverg + fdCalStatusHtml() + `
       <div class="card-title" style="margin-bottom:10px;">📊 Resumo dos ${regimeInfo(ano).plural} — ${ano}</div>
       <div style="overflow-x:auto;">
         <table class="cal-bim-table">
@@ -21219,6 +21500,7 @@ function calSalvarEvento() {
 
   _calendarioEscolarCarregado = true;
   save();
+  fdAgendarEnvioCalendario();
   calFecharFormEvento();
   renderCalendario();
   showToast(sinc ? `✅ Evento salvo! ${sinc}` : '✅ Evento salvo!', sinc ? 5000 : undefined);
@@ -21302,6 +21584,7 @@ function calAjustarPeriodosAoCalendario() {
   if (!n) { showToast('❗ Não deu para ajustar: o início ficaria depois do fim. Confira em "Configurar períodos".'); return; }
   _calendarioEscolarCarregado = true;
   save();
+  fdAgendarEnvioCalendario();
   renderCalendario();
   showToast('✅ Períodos ajustados às datas do calendário — dias letivos recalculados.');
 }
@@ -21769,6 +22052,7 @@ function calExcluirEvento(id) {
   db.calendarioEscolar.eventos = db.calendarioEscolar.eventos.filter(e => e.id !== id);
   _calendarioEscolarCarregado = true;
   save();
+  fdAgendarEnvioCalendario();
   renderCalendario();
   showToast('🗑️ Evento excluído.');
 }
@@ -21842,6 +22126,7 @@ function calSalvarBimestres() {
   _calSincronizarEventosDosPeriodos(antes);
   _calendarioEscolarCarregado = true;
   save();
+  fdAgendarEnvioCalendario();
   calFecharBimestres();
   renderCalendario();
   showToast('✅ ' + regimeInfo(db.calendarioEscolar.ano).plural + ' salvos!');
