@@ -19,6 +19,7 @@
 //   https://SEU-DOMINIO.vercel.app/api/backup-cron
 
 import { createSign } from 'node:crypto';
+import { contaServico, tokenServico } from './_lib/google.js';
 
 const PROJECT_ID   = 'escola-ponte-saber';
 const API_KEY      = process.env.FIREBASE_WEB_API_KEY;
@@ -91,8 +92,12 @@ function fromFsValue(v) {
 
 // ── Lê um documento do Firestore via REST ────────────────────────────────────
 async function lerDoc(docId) {
-  const url = `https://firestore.googleapis.com/v1/projects/${PROJECT_ID}/databases/(default)/documents/appdata/${docId}?key=${API_KEY}`;
-  const r = await fetch(url);
+  // Com a conta de serviço (FIREBASE_SERVICE_ACCOUNT) o backup continua
+  // funcionando depois que o banco exigir login; sem ela, usa a chave web.
+  const base = `https://firestore.googleapis.com/v1/projects/${PROJECT_ID}/databases/(default)/documents/appdata/${docId}`;
+  const r = contaServico()
+    ? await fetch(base, { headers: { Authorization: 'Bearer ' + await tokenServico() } })
+    : await fetch(`${base}?key=${API_KEY}`);
   if (r.status === 404) return null;
   if (!r.ok) throw new Error(`Firestore ${docId}: HTTP ${r.status}`);
   const j = await r.json();
