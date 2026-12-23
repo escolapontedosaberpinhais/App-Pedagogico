@@ -39,7 +39,9 @@ const DOCS = [
   'turmas', 'alunos', 'planejamentos', 'pareceres',
   'avaliacoes', 'usuarios', 'chatGeral', 'horaAtividade',
   'rotinas', 'config', 'ocorrencias', 'agendaFormacao',
-  'notificacoes',
+  'notificacoes', 'observacoes', 'orientacoes', 'atividades', 'impressoes',
+  'marcosDesenvolvimento', 'diasSemAula', 'entregasPareceres',
+  'calendariosEscolares', 'calendarioEscolar', 'manuais', 'lembretes',
 ];
 
 // Rótulos amigáveis para o resumo do conteúdo do backup
@@ -224,7 +226,7 @@ export default async function handler(req, res) {
   };
 
   const faltando = [];
-  if (!API_KEY)   faltando.push('FIREBASE_WEB_API_KEY');
+  if (!API_KEY && !contaServico()) faltando.push('FIREBASE_WEB_API_KEY');
   if (!FOLDER_ID) faltando.push('GDRIVE_FOLDER_ID');
   if (!usaOAuth && !SA_JSON) {
     faltando.push('GOOGLE_OAUTH_CLIENT_ID + GOOGLE_OAUTH_CLIENT_SECRET + GOOGLE_OAUTH_REFRESH_TOKEN (ou GDRIVE_SA_JSON)');
@@ -272,6 +274,14 @@ export default async function handler(req, res) {
       }
     }
     diag.colecoesColetadas = coletados;
+    // Leitura recusada não pode virar "backup concluído" com arquivo incompleto
+    const erros = resultados.filter(r => r.status === 'rejected').map(r => r.reason?.message || 'erro');
+    if (erros.length || !coletados) {
+      diag.error = 'Não foi possível ler o banco: ' + (erros.slice(0, 3).join('; ') || 'nenhum dado encontrado');
+      return res.status(500).json(diag);
+    }
+    // Senhas não vão para o arquivo de backup
+    if (Array.isArray(backup.usuarios)) backup.usuarios = backup.usuarios.map(({ senha, ...u }) => u);
 
     // Resumo do conteúdo — quantos registros de cada tipo há no backup
     const resumo = montarResumo(backup);
