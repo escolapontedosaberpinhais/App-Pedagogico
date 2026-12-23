@@ -4410,7 +4410,7 @@ function _listarPlanejamentos() {
     <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;">
       <div style="display:flex;align-items:center;gap:8px;">
         <label style="font-weight:600;font-size:14px;">Ano:</label>
-        <select id="cal-ano" onchange="renderCalendario()" style="padding:7px 12px;border:1.5px solid var(--gray-200);border-radius:6px;font-size:15px;font-weight:700;color:var(--green-dark);">
+        <select id="cal-ano" onchange="this.dataset.escolhido=this.value;renderCalendario()" style="padding:7px 12px;border:1.5px solid var(--gray-200);border-radius:6px;font-size:15px;font-weight:700;color:var(--green-dark);">
           <option value="2026">2026</option>
           <option value="2027">2027</option>
           <option value="2028">2028</option>
@@ -5082,7 +5082,7 @@ window.addEventListener('unhandledrejection', evt => {
 // =====================================================================
 // STORAGE HELPERS
 // =====================================================================
-const APP_VERSION = 'v2.48.0';
+const APP_VERSION = 'v2.49.0';
 // Exibe a versão no header e no drawer
 (function(){
   const els = ['app-version-label','header-version'];
@@ -5278,7 +5278,7 @@ async function loadFromFirestore() {
     const _COLECOES = [
       'turmas', 'alunos', 'planejamentos', 'pareceres', 'avaliacoes', 'usuarios',
       'config', 'notificacoes', 'horaAtividade', 'rotinas', 'atividades', 'diasSemAula',
-      'entregasPareceres', 'ocorrencias', 'agendaFormacao', 'calendarioEscolar',
+      'entregasPareceres', 'ocorrencias', 'agendaFormacao', 'calendarioEscolar', 'calendariosEscolares',
       'observacoes', 'impressoes', 'chatGeral', 'orientacoes', 'marcosDesenvolvimento',
       'manuais', 'lembretes',
     ];
@@ -5360,17 +5360,33 @@ async function loadFromFirestore() {
       }
     }
     _agendaFormacaoCarregada = true;
+    // Um calendário por ano (documento calendariosEscolares). O documento
+    // antigo, de um calendário só, segue existindo como espelho para
+    // aparelhos com a versão anterior; o que eles gravarem é incorporado.
+    const rCals = _doc.calendariosEscolares;
+    const temMapa = !!(rCals && rCals.exists);
+    db.calendariosEscolares = temMapa ? (rCals.data().data || {}) : {};
+    if (!temMapa) {
+      const lsMapa = LS.get('ps_calendarios_escolares', null);
+      if (lsMapa && typeof lsMapa === 'object' && !Array.isArray(lsMapa)) db.calendariosEscolares = lsMapa;
+    }
+    let calMigrou = false;
     if (rCal.exists) {
-      db.calendarioEscolar = rCal.data().data ?? null;
+      const antigo = rCal.data();
+      if (!temMapa && antigo && antigo.data) {
+        // Primeira vez nesta versão: cópia de segurança antes de mudar o formato
+        FSREF('calendarioEscolarBackup').set({ data: antigo.data, em: new Date().toISOString() })
+          .catch(e => logger.warn({ module: 'sync', action: 'backup-calendario', message: 'Erro ao copiar calendário antigo', error: e }));
+        LS.set('ps_calendario_escolar_backup', antigo.data);
+      }
+      calMigrou = calIncorporarAntigo(antigo) || (!temMapa && calAnosSalvos().length > 0);
     } else {
       const lsCal = LS.get('ps_calendario_escolar', null);
-      if (lsCal) {
-        db.calendarioEscolar = lsCal;
-        FSREF('calendarioEscolar').set({ data: db.calendarioEscolar })
-          .catch(e => logger.warn({ module: 'sync', action: 'restore-calendario', message: 'Erro ao restaurar calendário', error: e }));
-      }
+      if (lsCal && lsCal.ano && !calDoAno(lsCal.ano)) { calGuardar(lsCal); calMigrou = true; }
     }
+    calSelecionarAno(calAnoEspelho());
     _calendarioEscolarCarregado = true;
+    if (calMigrou) calGravarMapa();
     if (rChat.exists) {
       db.chatGeral = rChat.data().data ?? [];
     }
@@ -5737,7 +5753,14 @@ function saveToFirestore() {
   // Lembretes: mesma regra, so a direcao grava
   if (_lembretesCarregados && currentUser?.papel === 'diretor') batch.set(FSREF('lembretes'), { data: db.lembretes });
   if (_agendaFormacaoCarregada) batch.set(FSREF('agendaFormacao'), { data: db.agendaFormacao });
-  if (_calendarioEscolarCarregado && db.calendarioEscolar) batch.set(FSREF('calendarioEscolar'), { data: db.calendarioEscolar });
+  if (_calendarioEscolarCarregado) {
+    if (db.calendarioEscolar) calGuardar(db.calendarioEscolar);
+    if (calAnosSalvos().length) {
+      batch.set(FSREF('calendariosEscolares'), { data: db.calendariosEscolares });
+      const esp = calDoAno(calAnoEspelho());
+      if (esp) batch.set(FSREF('calendarioEscolar'), { data: esp, espelhoV2: true });
+    }
+  }
   batch.set(FSREF('diasSemAula'), { data: db.diasSemAula });
   batch.set(FSREF('entregasPareceres'), { data: db.entregasPareceres });
   batch.commit()
@@ -5918,12 +5941,23 @@ function setupSync() {
       refreshCurrentView();
     }
   });
-  FSREF('calendarioEscolar').onSnapshot((doc) => {
+  FSREF('calendariosEscolares').onSnapshot((doc) => {
     if (doc.exists && !doc.metadata.hasPendingWrites) {
-      db.calendarioEscolar = doc.data().data ?? null;
+      db.calendariosEscolares = doc.data().data || {};
       _calendarioEscolarCarregado = true;
-      if (db.calendarioEscolar) LS.set('ps_calendario_escolar', db.calendarioEscolar);
+      calSelecionarAno(calAnoExibido());
+      LS.set('ps_calendarios_escolares', db.calendariosEscolares);
       refreshCurrentView();
+    }
+  });
+  // Documento antigo: só interessa o que uma versão anterior do app gravar
+  FSREF('calendarioEscolar').onSnapshot((doc) => {
+    if (doc.exists && !doc.metadata.hasPendingWrites && _calendarioEscolarCarregado) {
+      if (calIncorporarAntigo(doc.data())) {
+        calSelecionarAno(calAnoExibido());
+        calGravarMapa();
+        refreshCurrentView();
+      }
     }
   });
   FSREF('chatGeral').onSnapshot((doc) => {
@@ -6021,7 +6055,8 @@ let db = {
   orientacoes: [],
   impressoes: [],
   agendaFormacao: [],
-  calendarioEscolar: null,
+  calendarioEscolar: null,        // calendário do ano exibido na aba (aponta para um item do mapa abaixo)
+  calendariosEscolares: {},       // um calendário por ano: { '2026': {...}, '2027': {...} }
   chatGeral: [],
   marcosDesenvolvimento: [],
   manuais: LS.get('ps_manuais', []),
@@ -6073,7 +6108,7 @@ function save() {
   LS.set('ps_manuais', db.manuais);
   LS.set('ps_lembretes', db.lembretes);
   LS.set('ps_agenda_formacao', db.agendaFormacao);
-  if (db.calendarioEscolar) LS.set('ps_calendario_escolar', db.calendarioEscolar);
+  if (calAnosSalvos().length) { LS.set('ps_calendarios_escolares', db.calendariosEscolares); const _esp = calDoAno(calAnoEspelho()); if (_esp) LS.set('ps_calendario_escolar', _esp); }
   // Firestore
   saveToFirestore();
 }
@@ -8072,7 +8107,7 @@ function previewRegime() {
         <strong>${escapeHtml(r.nome)}</strong> sozinho. Os registros de ${anoLetivoAtual()} continuam
         como estão, e os filtros seguem mostrando os períodos antigos.
       </div>`;
-    if (db.calendarioEscolar && Number(db.calendarioEscolar.ano) === prox) {
+    if (calDoAno(prox)) {
       html += `<div style="background:#fef3c7;border:1px solid #fbbf24;border-radius:8px;padding:12px 14px;margin-top:10px;">
           <strong style="color:#92400e;font-size:13px;">⚠️ Já existe calendário de ${prox}</strong>
           <div style="font-size:12.5px;color:#78350f;margin-top:5px;">
@@ -9383,7 +9418,7 @@ function periodoDaData(dataISO) {
   const hoje = String(dataISO || '').slice(0, 10);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(hoje)) return '';
   const ano  = Number(hoje.slice(0, 4));
-  const cal  = db.calendarioEscolar;
+  const cal  = calDoAno(ano);
 
   if (cal && Number(cal.ano) === ano && Array.isArray(cal.bimestres)) {
     const dentro = cal.bimestres.find(b => hoje >= b.inicio && hoje <= b.fim);
@@ -19022,8 +19057,8 @@ function fdAplicarSincronizacao() {
 const FD_CAL_ANO_MINIMO = 2027;
 const FD_TIPO_RECESSO = { recesso: 'recesso', colonia: 'colonia', formacao: 'formacao' };
 
-function fdCalendarioPayload() {
-  const cal = db.calendarioEscolar;
+function fdCalendarioPayload(calAlvo) {
+  const cal = calAlvo || db.calendarioEscolar;
   if (!cal) return null;
   const ano = Number(cal.ano);
   const ini = `${ano}-01-01`, fim = `${ano}-12-31`;
@@ -19072,17 +19107,20 @@ function fdCalStatusHtml() {
   return `<div class="fd-cal-status" style="font-size:12.5px;color:var(--gray-600);margin-top:10px;">🔗 Financeiro (calendário ${ano}): ${linha}${btn}</div>`;
 }
 
-let _fdCalTimer = null;
+// Agrupa alterações seguidas; um temporizador por ano, guardando o ano que
+// foi editado (trocar de ano no seletor não muda o que vai ser enviado).
+const _fdCalTimers = {};
 function fdAgendarEnvioCalendario() {
   if (!financeDeskApiKey || !db.calendarioEscolar) return;
-  if (Number(db.calendarioEscolar.ano) < FD_CAL_ANO_MINIMO) return;
-  clearTimeout(_fdCalTimer);
-  _fdCalTimer = setTimeout(() => fdEnviarCalendario(false), 2500);
+  const ano = Number(db.calendarioEscolar.ano);
+  if (ano < FD_CAL_ANO_MINIMO) return;
+  clearTimeout(_fdCalTimers[ano]);
+  _fdCalTimers[ano] = setTimeout(() => fdEnviarCalendario(false, ano), 2500);
 }
 
-async function fdEnviarCalendario(manual) {
+async function fdEnviarCalendario(manual, ano) {
   if (!calPodeEditar()) { if (manual) showToast('🔒 Seu perfil não pode editar o calendário.'); return; }
-  const payload = fdCalendarioPayload();
+  const payload = fdCalendarioPayload(ano ? calDoAno(ano) : null);
   if (!payload) return;
   if (payload.ano < FD_CAL_ANO_MINIMO) { if (manual) showToast(`ℹ️ O calendário de ${payload.ano} não é enviado ao financeiro.`); return; }
   if (!payload.feriados.length && !payload.recessos.length) {
@@ -19528,7 +19566,7 @@ function dadosParaBackup() {
     atividades: db.atividades, horaAtividade: db.horaAtividade,
     marcosDesenvolvimento: db.marcosDesenvolvimento,
     avaliacoes: db.avaliacoes, diasSemAula: db.diasSemAula,
-    agendaFormacao: db.agendaFormacao, calendarioEscolar: db.calendarioEscolar,
+    agendaFormacao: db.agendaFormacao, calendarioEscolar: calDoAno(calAnoEspelho()) || db.calendarioEscolar, calendariosEscolares: db.calendariosEscolares,
     entregasPareceres: db.entregasPareceres, impressoes: db.impressoes,
     regimesPorAno: db.regimesPorAno, cotasCopias: db.cotasCopias, setores: db.setores, manuais: db.manuais, lembretes: db.lembretes,
     usuarios: db.usuarios.map(u => ({ id: u.id, nome: u.nome, usuario: u.usuario, email: u.email, papel: u.papel, turmaIds: u.turmaIds })),
@@ -21047,22 +21085,90 @@ function _calEventos2026() {
   ];
 }
 
+// ── Um calendário por ano ────────────────────────────────────────────────
+// db.calendariosEscolares guarda todos os anos; db.calendarioEscolar aponta
+// para o do ano exibido na aba (o mesmo objeto, então editar um edita o
+// outro). Criar 2027 não toca em 2026. O documento antigo de um calendário
+// só continua sendo gravado como espelho do ano em vigor (espelhoV2), para
+// aparelhos que ainda estejam na versão anterior.
+function calDoAno(ano) {
+  const k = String(Number(ano));
+  return (db.calendariosEscolares && db.calendariosEscolares[k]) || null;
+}
+function calDaData(dataStr) { return calDoAno(String(dataStr || '').slice(0, 4)); }
+function calAnosSalvos() {
+  return Object.keys(db.calendariosEscolares || {}).map(Number).filter(n => n > 2000).sort((a, b) => a - b);
+}
+// Ano em vigor: o do ano corrente; senão o mais recente já passado; senão o primeiro
+function calAnoEspelho() {
+  const anos = calAnosSalvos();
+  const atual = anoLetivoAtual();
+  if (anos.includes(atual)) return atual;
+  const antes = anos.filter(a => a <= atual);
+  return antes.length ? antes[antes.length - 1] : (anos[0] || null);
+}
+function calAnoExibido() {
+  return Number(db.calendarioEscolar?.ano) || Number(document.getElementById('cal-ano')?.value) || calAnoEspelho() || anoLetivoAtual();
+}
+function calGuardar(cal) {
+  if (!cal || !cal.ano) return;
+  db.calendariosEscolares = db.calendariosEscolares || {};
+  db.calendariosEscolares[String(Number(cal.ano))] = cal;
+}
+function calSelecionarAno(ano) { db.calendarioEscolar = ano ? calDoAno(ano) : null; }
+// O que veio do documento antigo SEM a marca desta versão foi gravado por um
+// app desatualizado: vale como edição daquele ano (os outros anos ficam).
+function calIncorporarAntigo(doc) {
+  if (!doc || !doc.data || !doc.data.ano || doc.espelhoV2) return false;
+  const cal = doc.data;
+  const atual = calDoAno(cal.ano);
+  if (atual && JSON.stringify(atual) === JSON.stringify(cal)) return false;
+  calGuardar(cal);
+  logger.audit({ module: 'calendario', action: 'incorporar-antigo', message: `Calendário ${cal.ano} recebido de uma versão anterior do app` });
+  return true;
+}
+function calGravarMapa() {
+  if (!calAnosSalvos().length) return;
+  FSREF('calendariosEscolares').set({ data: db.calendariosEscolares })
+    .catch(e => logger.warn({ module: 'sync', action: 'calendarios', message: 'Erro ao gravar calendários', error: e }));
+  const esp = calDoAno(calAnoEspelho());
+  if (esp) FSREF('calendarioEscolar').set({ data: esp, espelhoV2: true })
+    .catch(e => logger.warn({ module: 'sync', action: 'calendario-espelho', message: 'Erro ao gravar espelho do calendário', error: e }));
+  LS.set('ps_calendarios_escolares', db.calendariosEscolares);
+}
+// Seletor de ano: os anos salvos e, em volta, o ano corrente e o próximo
+function calPopularAnos() {
+  const sel = document.getElementById('cal-ano');
+  if (!sel) return;
+  const atual = anoLetivoAtual();
+  const anos = [...new Set([...calAnosSalvos(), atual - 1, atual, atual + 1, atual + 2])].sort((a, b) => a - b);
+  const valor = Number(sel.dataset.escolhido || 0) || calAnoExibido();
+  sel.innerHTML = anos.map(a => `<option value="${a}">${a}${calDoAno(a) ? '' : ' (sem calendário)'}</option>`).join('');
+  sel.value = String(anos.includes(valor) ? valor : atual);
+}
+
 function _calInicializarSeLazio(ano) {
-  // Só inicializa se não há NENHUM dado — nunca sobrescreve dados existentes
-  if (!db.calendarioEscolar) {
-    db.calendarioEscolar = _calDefaultData(ano);
+  // Só cria o ano que não existe; nunca mexe nos outros
+  if (!calDoAno(ano)) {
+    const novo = _calDefaultData(ano);
+    calGuardar(novo);
+    db.calendarioEscolar = novo;
     _calendarioEscolarCarregado = true;
     save();
   }
 }
 
+
 function calCriarParaAno(ano) {
   if (!calPodeEditar()) { showToast('🔒 Seu perfil não pode editar o calendário.'); return; }
-  const anual = ano || parseInt(document.getElementById('cal-ano')?.value || 2026);
-  if (db.calendarioEscolar && db.calendarioEscolar.ano !== anual) {
-    if (!confirm(`Isso vai substituir o calendário atual (${db.calendarioEscolar.ano}) pelo padrão de ${anual}. Continuar?`)) return;
-  }
-  db.calendarioEscolar = _calDefaultData(anual);
+  const anual = ano || parseInt(document.getElementById('cal-ano')?.value || anoLetivoAtual());
+  // Cada ano tem o seu: criar 2027 não altera 2026. Só pergunta se ESTE ano já existe.
+  if (calDoAno(anual) && !confirm(`Já existe um calendário de ${anual}. Recomeçar o de ${anual} do zero? Os eventos de ${anual} serão apagados; os outros anos não mudam.`)) return;
+  const novoCal = _calDefaultData(anual);
+  calGuardar(novoCal);
+  db.calendarioEscolar = novoCal;
+  const selAno = document.getElementById('cal-ano');
+  if (selAno) selAno.dataset.escolhido = String(anual);
   _calendarioEscolarCarregado = true;
   save();
   fdAgendarEnvioCalendario();
@@ -21126,9 +21232,10 @@ function calVeInternos() {
 }
 
 function _calEventosDaData(dataStr, incluirInternos = true) {
-  if (!db.calendarioEscolar) return [];
+  const cal = calDaData(dataStr) || db.calendarioEscolar;
+  if (!cal) return [];
   const mostrarInternos = incluirInternos && calVeInternos();
-  return db.calendarioEscolar.eventos.filter(ev =>
+  return (cal.eventos || []).filter(ev =>
     (mostrarInternos || !ev.interno) && _calDatasDoEvento(ev).includes(dataStr));
 }
 
@@ -21146,7 +21253,7 @@ function _calCorDaData(dataStr, incluirInternos = true) {
 // aparece vermelha de feriado E com a moldura do Vox Dei, sem uma apagar a
 // outra — que era exatamente o risco de pintar o fundo.
 function _calRecorrentesDaData(dataStr) {
-  const cal = db.calendarioEscolar;
+  const cal = calDaData(dataStr) || db.calendarioEscolar;
   if (!cal || !Array.isArray(cal.recorrentes) || !cal.recorrentes.length) return [];
   const dow = new Date(dataStr + 'T12:00:00').getDay();
   return cal.recorrentes.filter(r =>
@@ -21162,13 +21269,15 @@ function _calMolduraDaData(dataStr) {
 }
 
 function _calNoBimestre(dataStr) {
-  if (!db.calendarioEscolar) return false;
-  return db.calendarioEscolar.bimestres.some(b => dataStr >= b.inicio && dataStr <= b.fim);
+  const cal = calDaData(dataStr) || db.calendarioEscolar;
+  if (!cal) return false;
+  return (cal.bimestres || []).some(b => dataStr >= b.inicio && dataStr <= b.fim);
 }
 
 function _calDiasLetivosCount(bimestre) {
-  if (!db.calendarioEscolar) return 0;
-  const eventos = db.calendarioEscolar.eventos;
+  const cal = calDaData(bimestre?.inicio) || db.calendarioEscolar;
+  if (!cal) return 0;
+  const eventos = cal.eventos || [];
   const inicio = new Date(bimestre.inicio + 'T12:00:00');
   const fim = new Date(bimestre.fim + 'T12:00:00');
   let count = 0;
@@ -21258,7 +21367,9 @@ function renderMesCalendario(ano, mes) {
 function renderCalendario() {
   const anoEl = document.getElementById('cal-ano');
   if (!anoEl) return;
-  const ano = parseInt(anoEl.value) || 2026;
+  calPopularAnos();
+  const ano = parseInt(anoEl.value) || anoLetivoAtual();
+  calSelecionarAno(ano);
   aplicarRotulosCalendario(ano);
   const podeEditar = calPodeEditar();
   document.querySelectorAll('#tab-calendario .cal-so-gestao').forEach(el => { el.style.display = podeEditar ? '' : 'none'; });
@@ -21339,7 +21450,14 @@ function renderCalendario() {
         </ul>
         ${calPodeEditar() ? `<button class="btn btn-primary btn-sm" onclick="calAjustarPeriodosAoCalendario()">🔄 Usar as datas do calendário</button>` : ''}
       </div>` : '';
-    bimDiv.innerHTML = avisoDiverg + fdCalStatusHtml() + `
+    const _qtdFer = (db.calendarioEscolar.eventos || []).filter(e => e.tipo === 'feriado').length;
+    const _qtdRec = (db.calendarioEscolar.eventos || []).filter(e => FD_TIPO_RECESSO[e.tipo]).length;
+    const avisoFaltam = (!_qtdFer || !_qtdRec) ? `
+      <div class="cal-faltam" style="background:#eff6ff;border:1px solid #93c5fd;border-radius:8px;padding:12px 14px;margin-bottom:12px;font-size:12.5px;color:#1e3a8a;">
+        <strong>📝 Calendário ${ano} incompleto:</strong> ${_qtdFer ? _qtdFer + ' feriado(s)' : 'nenhum feriado'} e ${_qtdRec ? _qtdRec + ' recesso(s)/colônia/formação' : 'nenhum recesso, colônia ou formação'} cadastrados.
+        Cadastre-os em <strong>Novo Evento</strong>: o app não preenche essas datas sozinho.${financeDeskApiKey && ano >= FD_CAL_ANO_MINIMO ? ' O financeiro recebe o calendário a cada alteração; até completar, ele fica com a versão parcial.' : ''}
+      </div>` : '';
+    bimDiv.innerHTML = avisoDiverg + avisoFaltam + fdCalStatusHtml() + `
       <div class="card-title" style="margin-bottom:10px;">📊 Resumo dos ${regimeInfo(ano).plural} — ${ano}</div>
       <div style="overflow-x:auto;">
         <table class="cal-bim-table">
