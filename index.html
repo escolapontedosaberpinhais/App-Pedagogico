@@ -2379,11 +2379,8 @@ function _listarPlanejamentos() {
       O <strong>calendário escolar</strong> é feito aqui e vai para o financeiro (a partir de 2027).
       Os registros ficam ligados pelo código do financeiro; nada é apagado automaticamente.
     </div>
-    <div class="config-row">
-      <input type="password" id="financedesk-key" placeholder="Chave de API do FinanceDesk (X-API-Key)" />
-      <button class="btn btn-primary" onclick="saveFinanceDeskKey()">💾 Salvar chave</button>
-      <button class="btn btn-secondary" onclick="toggleFdKeyVisibility()">👁️ Mostrar</button>
-    </div>
+    <div id="fd-acesso" style="font-size:13px;line-height:1.6;"></div>
+    <div style="font-size:12px;color:var(--gray-500);margin-top:6px;">A chave do financeiro fica só no servidor (Vercel), nunca no aparelho. Para usar o financeiro, entre com a conta Google autorizada pela direção.</div>
     <div id="financedesk-status" style="margin-top:10px;font-size:13px;"></div>
     <div class="btn-row" style="margin-top:12px;">
       <button class="btn btn-secondary" onclick="fdPrevisualizarSincronizacao()">🔄 Sincronizar turmas e profissionais</button>
@@ -5082,7 +5079,7 @@ window.addEventListener('unhandledrejection', evt => {
 // =====================================================================
 // STORAGE HELPERS
 // =====================================================================
-const APP_VERSION = 'v2.49.0';
+const APP_VERSION = 'v2.50.0';
 // Exibe a versão no header e no drawer
 (function(){
   const els = ['app-version-label','header-version'];
@@ -5426,7 +5423,7 @@ async function loadFromFirestore() {
         localStorage.setItem('ps_apps_script_url', rCfg.data().appsScriptUrl);
         appsScriptUrl = rCfg.data().appsScriptUrl;
       }
-      if (rCfg.data().financeDeskApiKey) {
+      if (rCfg.data().financeDeskApiKey && !fdServidor.chaveServidor) {   // transição: some quando a chave nova estiver no servidor
         financeDeskApiKey = rCfg.data().financeDeskApiKey;
         localStorage.setItem('ps_financedesk_key', financeDeskApiKey);
       }
@@ -6183,6 +6180,7 @@ function trocarSenha() {
 }
 
 function fazerLogout() {
+  sessionStorage.removeItem('ps_fd_gtoken');
   logger.audit({ module: 'auth', action: 'logout', message: `Logout: ${currentUser?.nome || 'desconhecido'} (${currentUser?.papel || ''})` });
   chatEncerrarSessao();     // conversas privadas nao podem sobreviver a troca de usuario
   document.getElementById('lembretes-popup')?.remove();
@@ -8415,14 +8413,7 @@ window.addEventListener('DOMContentLoaded', async () => {
   document.getElementById('apps-script-url').value = savedUrl;
   updateCloudStatus(true);
 
-  if (financeDeskApiKey) {
-    const fdKeyEl = document.getElementById('financedesk-key');
-    if (fdKeyEl) fdKeyEl.value = financeDeskApiKey;
-    const fdStatus = document.getElementById('financedesk-status');
-    if (fdStatus) fdStatus.innerHTML = '<span style="color:var(--green);">✅ Chave configurada</span>';
-    const fdBtn = document.getElementById('btn-importar-fd');
-    if (fdBtn) fdBtn.style.display = '';
-  }
+  fdCarregarConfig();
 
   // Restaura sessão ou mostra login
   const sess = getSession();
@@ -18798,42 +18789,163 @@ function disconnectAppsScript() {
   showToast('Desconectado.');
 }
 
-function saveFinanceDeskKey() {
-  const key = document.getElementById('financedesk-key').value.trim();
-  if (!key) { showToast('⚠️ Cole a chave de API do FinanceDesk.'); return; }
-  financeDeskApiKey = key;
-  localStorage.setItem('ps_financedesk_key', key);
-  FSREF('config').set({ financeDeskApiKey: key }, { merge: true })
-    .catch(e => logger.error({ module: 'config', action: 'save-financedesk-key', message: 'Erro ao salvar chave FinanceDesk', error: e }));
-  const fdStatus = document.getElementById('financedesk-status');
-  if (fdStatus) fdStatus.innerHTML = '<span style="color:var(--green);">✅ Chave configurada</span>';
-  const fdBtn = document.getElementById('btn-importar-fd');
-  if (fdBtn) fdBtn.style.display = '';
-  showToast('✅ Chave FinanceDesk salva!');
+// ── Acesso ao financeiro: login com Google + chave só no servidor ────────
+// O servidor (api/fd-proxy) confere o login com o Google e só aceita os
+// e-mails autorizados na Vercel. A chave do financeiro fica lá; a chave
+// antiga que o app guardava é apagada assim que o servidor tiver a nova.
+let fdServidor = { carregado: false, googleClientId: '', chaveServidor: false };
+let _fdCfgPromessa = null;
+
+function fdAtivo() { return fdServidor.chaveServidor || !!financeDeskApiKey; }
+
+async function fdCarregarConfig(forcar) {
+  if (_fdCfgPromessa && !forcar) return _fdCfgPromessa;
+  _fdCfgPromessa = (async () => {
+    try {
+      const r = await fetch(`${FINANCEDESK_PROXY_URL}?recurso=config`, { cache: 'no-store' });
+      const d = await r.json();
+      fdServidor = { carregado: true, googleClientId: d.googleClientId || '', chaveServidor: !!d.chaveServidor };
+      if (fdServidor.chaveServidor) fdApagarChaveLocal();
+    } catch (e) {
+      fdServidor.carregado = true;
+    }
+    fdRenderStatus();
+    return fdServidor;
+  })();
+  return _fdCfgPromessa;
 }
 
-function toggleFdKeyVisibility() {
-  const el = document.getElementById('financedesk-key');
-  if (el) el.type = el.type === 'password' ? 'text' : 'password';
+// A chave nova já está no servidor: some com a antiga deste aparelho e dos dados do app
+function fdApagarChaveLocal() {
+  const tinha = !!financeDeskApiKey || !!localStorage.getItem('ps_financedesk_key');
+  financeDeskApiKey = '';
+  localStorage.removeItem('ps_financedesk_key');
+  if (tinha || !fdApagarChaveLocal._feito) {
+    fdApagarChaveLocal._feito = true;
+    try {
+      FSREF('config').set({ financeDeskApiKey: firebase.firestore.FieldValue.delete() }, { merge: true })
+        .catch(e => logger.warn({ module: 'financedesk', action: 'apagar-chave', message: 'Erro ao apagar chave antiga', error: e }));
+    } catch (e) { /* sem banco: só o aparelho */ }
+  }
+}
+
+function _fdJwtDados(t) {
+  try { return JSON.parse(decodeURIComponent(escape(atob(t.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))))); } catch (e) { return null; }
+}
+function fdTokenAtual() {
+  const t = sessionStorage.getItem('ps_fd_gtoken') || '';
+  if (!t) return '';
+  const d = _fdJwtDados(t);
+  if (d && d.exp * 1000 > Date.now() + 60000) return t;
+  sessionStorage.removeItem('ps_fd_gtoken');
+  return '';
+}
+function fdEmailGoogle() { const t = fdTokenAtual(); return t ? (_fdJwtDados(t)?.email || '') : ''; }
+
+let _fdGisPromessa = null;
+function fdCarregarGIS() {
+  if (window.google?.accounts?.id) return Promise.resolve();
+  if (_fdGisPromessa) return _fdGisPromessa;
+  _fdGisPromessa = new Promise((ok, falha) => {
+    const s = document.createElement('script');
+    s.src = 'https://accounts.google.com/gsi/client';
+    s.async = true;
+    s.onload = () => ok();
+    s.onerror = () => { _fdGisPromessa = null; falha(new Error('Não foi possível abrir o login do Google. Verifique a internet.')); };
+    document.head.appendChild(s);
+  });
+  return _fdGisPromessa;
+}
+
+// Abre a janelinha com o botão do Google; resolve com o token
+// Uma janela só, mesmo com várias consultas pedindo login ao mesmo tempo
+let _fdLoginAberto = null;
+function fdEntrarGoogle() {
+  if (!_fdLoginAberto) _fdLoginAberto = _fdAbrirLoginGoogle().catch(e => { _fdLoginAberto = null; throw e; });
+  return _fdLoginAberto;
+}
+async function _fdAbrirLoginGoogle() {
+  await fdCarregarConfig();
+  if (!fdServidor.googleClientId) throw new Error('O login com Google ainda não foi configurado no servidor (Vercel).');
+  await fdCarregarGIS();
+  return new Promise((ok, falha) => {
+    const fundo = document.createElement('div');
+    fundo.id = 'fd-login-google';
+    fundo.className = 'modal-overlay';
+    fundo.style.display = 'flex';
+    fundo.innerHTML = `<div class="modal-box" style="max-width:380px;text-align:center;">
+        <h3 style="margin-bottom:8px;">🔐 Entrar com Google</h3>
+        <p style="font-size:13px;color:var(--gray-600);margin-bottom:14px;">Para usar o financeiro, confirme sua conta Google. Só os e-mails autorizados pela direção conseguem.</p>
+        <div id="fd-gbtn" style="display:flex;justify-content:center;min-height:44px;"></div>
+        <button class="btn btn-secondary btn-sm" style="margin-top:14px;" id="fd-gcancelar">Cancelar</button>
+      </div>`;
+    document.body.appendChild(fundo);
+    const fechar = () => { fundo.remove(); _fdLoginAberto = null; };
+    fundo.querySelector('#fd-gcancelar').onclick = () => { fechar(); falha(Object.assign(new Error('Login com Google cancelado.'), { status: 401, semLogin: true })); };
+    google.accounts.id.initialize({
+      client_id: fdServidor.googleClientId,
+      callback: (resp) => {
+        if (!resp || !resp.credential) return;
+        sessionStorage.setItem('ps_fd_gtoken', resp.credential);
+        fechar();
+        fdRenderStatus();
+        ok(resp.credential);
+      },
+    });
+    google.accounts.id.renderButton(fundo.querySelector('#fd-gbtn'), { theme: 'outline', size: 'large', text: 'signin_with', locale: 'pt-BR' });
+  });
+}
+
+function fdSairGoogle() {
+  sessionStorage.removeItem('ps_fd_gtoken');
+  try { window.google?.accounts?.id?.disableAutoSelect(); } catch (e) {}
+  fdRenderStatus();
+}
+
+function fdRenderStatus() {
+  const el = document.getElementById('fd-acesso');
+  const btnCad = document.getElementById('btn-importar-fd');
+  if (btnCad) btnCad.style.display = fdAtivo() ? '' : 'none';
+  if (!el) return;
+  const chave = fdServidor.chaveServidor
+    ? '<span style="color:var(--green);">✅ guardada no servidor</span>'
+    : financeDeskApiKey
+      ? '<span style="color:#b45309;">⚠️ ainda não cadastrada no servidor (Vercel); usando a chave antiga, provisoriamente</span>'
+      : '<span style="color:var(--red);">❌ não configurada</span>';
+  const email = fdEmailGoogle();
+  const conta = email
+    ? `✅ ${escapeHtml(email)} <button class="btn btn-secondary btn-sm" style="margin-left:6px;" onclick="fdSairGoogle()">Sair</button>`
+    : `<button class="btn btn-primary btn-sm" onclick="fdEntrarGoogle().catch(e=>showToast('⚠️ '+e.message))">🔐 Entrar com Google</button>`;
+  el.innerHTML = `<div>🔑 Chave do financeiro: ${chave}</div><div style="margin-top:6px;">👤 Conta Google: ${conta}</div>`;
 }
 
 // ── Integração FinanceDesk (base única) ──────────────────────────────────
 // Fontes: alunos, turmas e funcionários vêm do FinanceDesk; o calendário
 // escolar sai daqui. Os registros são ligados pelo id do financeiro (fdId),
 // nunca só pelo nome. Nada é apagado automaticamente.
-async function fdFetch(recurso, { params = {}, method = 'GET', body } = {}) {
-  if (!financeDeskApiKey) throw new Error('Configure a chave do FinanceDesk em Configurações.');
+async function fdFetch(recurso, { params = {}, method = 'GET', body, interativo = true } = {}) {
+  await fdCarregarConfig();
+  if (!fdAtivo()) throw new Error('A chave do financeiro ainda não foi cadastrada no servidor (Vercel).');
+  let token = fdTokenAtual();
+  if (!token) {
+    if (!interativo) throw Object.assign(new Error('Entre com a conta Google para usar o financeiro.'), { status: 401, semLogin: true });
+    token = await fdEntrarGoogle();
+  }
   const qs = new URLSearchParams({ recurso });
   Object.entries(params).forEach(([k, v]) => { if (v != null && v !== '') qs.set(k, String(v)); });
-  const init = { method, headers: { 'X-API-Key': financeDeskApiKey } };
+  const init = { method, headers: { Authorization: 'Bearer ' + token } };
+  // Transição: até a chave nova estar no servidor, a antiga ainda vai junto
+  if (!fdServidor.chaveServidor && financeDeskApiKey) init.headers['X-API-Key'] = financeDeskApiKey;
   if (body !== undefined) { init.headers['Content-Type'] = 'application/json'; init.body = JSON.stringify(body); }
   const resp = await fetch(`${FINANCEDESK_PROXY_URL}?${qs.toString()}`, init);
   let data = null;
   try { data = await resp.json(); } catch (e) { data = null; }
   if (!resp.ok) {
+    if (resp.status === 401) { sessionStorage.removeItem('ps_fd_gtoken'); fdRenderStatus(); }
     const msg = (data && (data.erro || data.error)) || `HTTP ${resp.status}`;
     const err = new Error(resp.status === 429 ? 'Muitas consultas ao financeiro; tente de novo em instantes.' : msg);
     err.status = resp.status;
+    if (resp.status === 401) err.semLogin = true;
     throw err;
   }
   return data;
@@ -18864,8 +18976,9 @@ function fdTurmaLocal(fdTurmaId, fdTurmaNome) {
 // existia aqui com o mesmo nome na mesma turma é vinculado, não duplicado.
 async function importarAlunosFinanceDesk(modo) {
   const manual = modo !== 'auto';
-  if (!financeDeskApiKey) {
-    if (manual) showToast('⚠️ Configure a chave de API do FinanceDesk em Configurações.');
+  await fdCarregarConfig();
+  if (!fdAtivo()) {
+    if (manual) showToast('⚠️ A chave do financeiro ainda não foi cadastrada no servidor (Vercel).');
     return;
   }
   if (manual) showToast('📥 Buscando alunos do FinanceDesk…');
@@ -18876,7 +18989,7 @@ async function importarAlunosFinanceDesk(modo) {
     while (pagina <= 40) {
       const params = { limite, pagina };
       if (cursor) params.atualizado_desde = cursor;
-      const data = await fdFetch('alunos', { params });
+      const data = await fdFetch('alunos', { params, interativo: manual });
       const lote = Array.isArray(data) ? data : (data.alunos || []);
       todos = todos.concat(lote);
       if (lote.length < limite) break;
@@ -19095,7 +19208,7 @@ function fdCalStatus() {
   try { return JSON.parse(localStorage.getItem('ps_fd_cal_sync') || 'null'); } catch (e) { return null; }
 }
 function fdCalStatusHtml() {
-  if (!financeDeskApiKey || !db.calendarioEscolar) return '';
+  if (!fdAtivo() || !db.calendarioEscolar) return '';
   const ano = Number(db.calendarioEscolar.ano);
   if (ano < FD_CAL_ANO_MINIMO) return `<div class="fd-cal-status" style="font-size:12.5px;color:var(--gray-500);margin-top:10px;">🔗 Financeiro: o calendário de ${ano} não é enviado (o financeiro já usa o de ${ano} em relatórios). A partir de ${FD_CAL_ANO_MINIMO}, cada alteração vai sozinha.</div>`;
   const st = fdCalStatus();
@@ -19111,7 +19224,7 @@ function fdCalStatusHtml() {
 // foi editado (trocar de ano no seletor não muda o que vai ser enviado).
 const _fdCalTimers = {};
 function fdAgendarEnvioCalendario() {
-  if (!financeDeskApiKey || !db.calendarioEscolar) return;
+  if (!fdAtivo() || !db.calendarioEscolar) return;
   const ano = Number(db.calendarioEscolar.ano);
   if (ano < FD_CAL_ANO_MINIMO) return;
   clearTimeout(_fdCalTimers[ano]);
@@ -19134,16 +19247,16 @@ async function fdEnviarCalendario(manual, ano) {
   try {
     let tentativa = 0;
     for (;;) {
-      try { await fdFetch('calendario', { method: 'PUT', body: payload }); break; }
+      try { await fdFetch('calendario', { method: 'PUT', body: payload, interativo: !!manual }); break; }
       catch (e) { if (e.status === 409 && ++tentativa < 3) { await new Promise(r => setTimeout(r, 1500)); continue; } throw e; }
     }
     marcar(true);
     logger.audit({ module: 'financedesk', action: 'calendario-put', message: `Calendário ${payload.ano} enviado ao FinanceDesk (${payload.feriados.length} feriados, ${payload.recessos.length} recessos)` });
     if (manual) showToast(`✅ Calendário ${payload.ano} enviado ao financeiro.`);
   } catch (e) {
-    marcar(false, e.message);
+    marcar(false, e.semLogin ? 'entre com Google e use "Enviar agora"' : e.message);
     logger.error({ module: 'financedesk', action: 'calendario-put', message: 'Erro ao enviar calendário', error: e });
-    showToast('⚠️ Calendário salvo aqui, mas não chegou ao financeiro: ' + e.message, 7000);
+    showToast('⚠️ Calendário salvo aqui, mas não chegou ao financeiro: ' + (e.semLogin ? 'entre com Google e clique em "Enviar agora".' : e.message), 7000);
   }
 }
 
@@ -19151,18 +19264,20 @@ function atualizarStatusFdSync() {
   const ts = parseInt(localStorage.getItem('ps_fd_last_sync') || '0', 10);
   const el = document.getElementById('financedesk-status');
   if (!el) return;
-  if (!financeDeskApiKey) { el.innerHTML = ''; return; }
+  if (!fdAtivo()) { el.innerHTML = ''; return; }
   if (!ts) {
-    el.innerHTML = '<span style="color:var(--green);">✅ Chave configurada — nunca sincronizado</span>';
+    el.innerHTML = '<span style="color:var(--gray-500);">Alunos: nunca sincronizado</span>';
     return;
   }
   const diff = Math.floor((Date.now() - ts) / 60000);
   const label = diff < 60 ? `há ${diff} min` : diff < 1440 ? `há ${Math.floor(diff/60)}h` : `há ${Math.floor(diff/1440)}d`;
-  el.innerHTML = `<span style="color:var(--green);">✅ Chave configurada · última sincronização ${label}</span>`;
+  el.innerHTML = `<span style="color:var(--green);">✅ Alunos: última sincronização ${label}</span>`;
 }
 
 async function autoSyncFinanceDesk() {
-  if (!financeDeskApiKey) return;
+  await fdCarregarConfig();
+  // Automático só com login do Google já feito nesta sessão (não abre janela)
+  if (!fdAtivo() || !fdTokenAtual()) return;
   if (sessionStorage.getItem('ps_fd_sync_done')) return;
   sessionStorage.setItem('ps_fd_sync_done', '1');
   // Incremental pelo atualizado_em; 1 vez por semana faz a carga completa
@@ -21455,7 +21570,7 @@ function renderCalendario() {
     const avisoFaltam = (!_qtdFer || !_qtdRec) ? `
       <div class="cal-faltam" style="background:#eff6ff;border:1px solid #93c5fd;border-radius:8px;padding:12px 14px;margin-bottom:12px;font-size:12.5px;color:#1e3a8a;">
         <strong>📝 Calendário ${ano} incompleto:</strong> ${_qtdFer ? _qtdFer + ' feriado(s)' : 'nenhum feriado'} e ${_qtdRec ? _qtdRec + ' recesso(s)/colônia/formação' : 'nenhum recesso, colônia ou formação'} cadastrados.
-        Cadastre-os em <strong>Novo Evento</strong>: o app não preenche essas datas sozinho.${financeDeskApiKey && ano >= FD_CAL_ANO_MINIMO ? ' O financeiro recebe o calendário a cada alteração; até completar, ele fica com a versão parcial.' : ''}
+        Cadastre-os em <strong>Novo Evento</strong>: o app não preenche essas datas sozinho.${fdAtivo() && ano >= FD_CAL_ANO_MINIMO ? ' O financeiro recebe o calendário a cada alteração; até completar, ele fica com a versão parcial.' : ''}
       </div>` : '';
     bimDiv.innerHTML = avisoDiverg + avisoFaltam + fdCalStatusHtml() + `
       <div class="card-title" style="margin-bottom:10px;">📊 Resumo dos ${regimeInfo(ano).plural} — ${ano}</div>
