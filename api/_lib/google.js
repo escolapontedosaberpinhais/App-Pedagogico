@@ -39,7 +39,7 @@ export async function tokenServico() {
     body: new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer', assertion: `${cab}.${corpo}.${b64url(ass)}` }),
   });
   const j = await r.json();
-  if (!r.ok || !j.access_token) throw new Error('Não foi possível obter o token da conta de serviço');
+  if (!r.ok || !j.access_token) throw new Error('conta de serviço recusada pelo Google: ' + (j.error_description || j.error || `HTTP ${r.status}`));
   _token = { valor: j.access_token, exp: agora + Number(j.expires_in || 3600) };
   return _token.valor;
 }

@@ -5091,7 +5091,7 @@ window.addEventListener('unhandledrejection', evt => {
 // =====================================================================
 // STORAGE HELPERS
 // =====================================================================
-const APP_VERSION = 'v2.52.0';
+const APP_VERSION = 'v2.52.1';
 // Exibe a versão no header e no drawer
 (function(){
   const els = ['app-version-label','header-version'];
@@ -6145,6 +6145,11 @@ function getSession() {
 // configurado, vale o login antigo (transição).
 // =====================================================================
 let _authCfg = null;
+// Por que o último acesso caiu no login antigo (aparece no cartão Login seguro)
+function authFalhou(etapa, detalhe) {
+  try { sessionStorage.setItem('ps_auth_falha', `${etapa}: ${detalhe}`.slice(0, 300)); } catch (e) {}
+  return 'indisponivel';
+}
 const authDisponivel = () => typeof firebase !== 'undefined' && typeof firebase.auth === 'function';
 function authEmail(usuario) {
   const u = String(usuario || '').trim().toLowerCase();
@@ -6168,25 +6173,28 @@ if (authDisponivel()) {
 
 // 'ok' | 'senha' | 'divergente' | 'bloqueado' | 'indisponivel'
 async function authEntrar(usuario, senha) {
-  if (!authDisponivel()) return 'indisponivel';
-  if (!(await authStatus()).configurado) return 'indisponivel';
+  sessionStorage.removeItem('ps_auth_falha');
+  if (!authDisponivel()) return authFalhou('navegador', 'o componente de login do Firebase não carregou');
+  // Consulta de novo se antes não estava configurado (a tela pode ter sido aberta antes)
+  if (!(await authStatus(!_authCfg?.configurado)).configurado) return authFalhou('servidor', 'login seguro não configurado');
   const auth = firebase.auth(), email = authEmail(usuario), pw = authSenha(senha);
   try { await auth.signInWithEmailAndPassword(email, pw); return 'ok'; }
   catch (e) {
     const c = e?.code || '';
     if (c === 'auth/too-many-requests') return 'bloqueado';
-    if (c === 'auth/network-request-failed' || c === 'auth/operation-not-allowed' || c === 'auth/internal-error') return 'indisponivel';
+    if (c === 'auth/network-request-failed' || c === 'auth/operation-not-allowed' || c === 'auth/internal-error') return authFalhou('entrada no Firebase', c);
   }
   let r;
   try {
     r = await fetch('/api/auth', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ acao: 'migrar', usuario, senha }) });
-  } catch (e) { return 'indisponivel'; }
+  } catch (e) { return authFalhou('criação da conta', 'sem resposta do servidor'); }
   if (r.status === 401) return 'senha';
   if (r.status === 429) return 'bloqueado';
-  if (!r.ok) return 'indisponivel';
   const j = await r.json().catch(() => ({}));
+  if (!r.ok) return authFalhou('criação da conta', `${j.erro || 'erro sem detalhe'} (HTTP ${r.status})`);
   if (j.jaMigrado) return 'divergente';   // senha antiga certa, mas a conta segura tem outra
-  try { await auth.signInWithEmailAndPassword(email, pw); return 'ok'; } catch (e) { return 'indisponivel'; }
+  try { await auth.signInWithEmailAndPassword(email, pw); return 'ok'; }
+  catch (e) { return authFalhou('entrada após criar a conta', e?.code || e?.message || 'erro'); }
 }
 
 async function authApi(acao, dados = {}) {
@@ -6214,9 +6222,11 @@ async function authRenderSituacao(sincronizar) {
   if (!st || !box) return;
   const cfg = await authStatus(sincronizar);
   const eu = authUsuarioFb();
+  const falha = eu ? '' : sessionStorage.getItem('ps_auth_falha');
   st.innerHTML = [
     cfg.configurado ? '✅ Servidor pronto para o login seguro.' : '⚠️ Falta configurar a conta de serviço do Firebase na Vercel (FIREBASE_SERVICE_ACCOUNT). Até lá, vale o login antigo.',
     eu ? '✅ Você entrou com o login seguro.' : (cfg.configurado ? '⚠️ Você entrou pelo login antigo. Saia e entre de novo para passar para o login seguro.' : ''),
+    falha ? `❌ Motivo na última tentativa: ${escapeHtml(falha)}` : '',
   ].filter(Boolean).map(t => `<div>${t}</div>`).join('');
   if (!sincronizar) return;
   if (!eu) { box.innerHTML = ''; return; }
