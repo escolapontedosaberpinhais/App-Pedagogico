@@ -26,6 +26,7 @@
 </script>
 <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-auth-compat.js"></script>
 <style>
   /* ═══ SISTEMA DE DESIGN — Ponte do Saber ═══════════════════════════════
      Os nomes antigos foram mantidos de proposito: eles aparecem em mais de
@@ -2441,6 +2442,17 @@ function _listarPlanejamentos() {
     </div>
     <div class="divider"></div>
     <div id="usuarios-list" class="item-list"></div>
+  </div>
+
+  <div class="card" id="card-login-seguro" style="display:none;">
+    <div class="card-title">🔐 Login seguro</div>
+    <div class="alert alert-info" style="margin-bottom:12px;">
+      Cada pessoa passa para o login seguro sozinha, no primeiro acesso, com o mesmo usuário e senha de sempre.
+      Acompanhe aqui quem já passou. Quando todos tiverem passado, o banco de dados poderá ser fechado.
+    </div>
+    <div id="auth-status" style="font-size:13.5px;margin-bottom:10px;"></div>
+    <button class="btn btn-secondary" onclick="authRenderSituacao(true)">🔄 Atualizar situação</button>
+    <div id="auth-situacao" style="margin-top:12px;"></div>
   </div>
 
   <!-- BACKUP E RESTAURAÇÃO -->
@@ -5079,7 +5091,7 @@ window.addEventListener('unhandledrejection', evt => {
 // =====================================================================
 // STORAGE HELPERS
 // =====================================================================
-const APP_VERSION = 'v2.51.0';
+const APP_VERSION = 'v2.52.0';
 // Exibe a versão no header e no drawer
 (function(){
   const els = ['app-version-label','header-version'];
@@ -6125,22 +6137,182 @@ function getSession() {
   try { return JSON.parse(sessionStorage.getItem('ps_sess')); } catch { return null; }
 }
 
-function fazerLogin() {
+// =====================================================================
+// LOGIN SEGURO (Firebase Authentication) — etapa 2, fase A
+// A conta segura de cada pessoa tem o id do cadastro (uid = usuario.id) e o
+// perfil guardado no servidor. Primeiro acesso: o servidor confere a senha
+// antiga e cria a conta com a mesma senha. Enquanto o servidor não estiver
+// configurado, vale o login antigo (transição).
+// =====================================================================
+let _authCfg = null;
+const authDisponivel = () => typeof firebase !== 'undefined' && typeof firebase.auth === 'function';
+function authEmail(usuario) {
+  const u = String(usuario || '').trim().toLowerCase();
+  const limpo = /^[a-z0-9]+([._-][a-z0-9]+)*$/.test(u) ? u
+    : 'u-' + Array.from(new TextEncoder().encode(u), b => b.toString(16).padStart(2, '0')).join('');
+  return `${limpo}@usuarios.escola-ponte-saber.app`;
+}
+const authSenha = s => `ps!${s}!ponte`;     // o login do Firebase exige 6+ caracteres
+const authUsuarioFb = () => (authDisponivel() ? firebase.auth().currentUser : null);
+async function authStatus(forcar) {
+  if (_authCfg && !forcar) return _authCfg;
+  try {
+    const r = await fetch('/api/auth?acao=status', { cache: 'no-store' });
+    _authCfg = r.ok ? await r.json() : { configurado: false };
+  } catch (e) { _authCfg = { configurado: false }; }
+  return _authCfg;
+}
+if (authDisponivel()) {
+  try { firebase.auth().setPersistence(firebase.auth.Auth.Persistence.SESSION); } catch (e) {}
+}
+
+// 'ok' | 'senha' | 'divergente' | 'bloqueado' | 'indisponivel'
+async function authEntrar(usuario, senha) {
+  if (!authDisponivel()) return 'indisponivel';
+  if (!(await authStatus()).configurado) return 'indisponivel';
+  const auth = firebase.auth(), email = authEmail(usuario), pw = authSenha(senha);
+  try { await auth.signInWithEmailAndPassword(email, pw); return 'ok'; }
+  catch (e) {
+    const c = e?.code || '';
+    if (c === 'auth/too-many-requests') return 'bloqueado';
+    if (c === 'auth/network-request-failed' || c === 'auth/operation-not-allowed' || c === 'auth/internal-error') return 'indisponivel';
+  }
+  let r;
+  try {
+    r = await fetch('/api/auth', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ acao: 'migrar', usuario, senha }) });
+  } catch (e) { return 'indisponivel'; }
+  if (r.status === 401) return 'senha';
+  if (r.status === 429) return 'bloqueado';
+  if (!r.ok) return 'indisponivel';
+  const j = await r.json().catch(() => ({}));
+  if (j.jaMigrado) return 'divergente';   // senha antiga certa, mas a conta segura tem outra
+  try { await auth.signInWithEmailAndPassword(email, pw); return 'ok'; } catch (e) { return 'indisponivel'; }
+}
+
+async function authApi(acao, dados = {}) {
+  const fu = authUsuarioFb();
+  if (!fu) throw new Error('Entre com o login seguro (saia e entre de novo)');
+  const r = await fetch('/api/auth', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + await fu.getIdToken() },
+    body: JSON.stringify({ acao, ...dados }),
+  });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.erro || `HTTP ${r.status}`);
+  return j;
+}
+
+// Direção define a senha de alguém também na conta segura
+async function authDefinirSenha(u, senha) {
+  if (!authUsuarioFb()) return false;
+  await authApi('senha', { id: String(u.id), usuario: u.usuario, nome: u.nome, papel: u.papel, senha });
+  return true;
+}
+
+async function authRenderSituacao(sincronizar) {
+  const st = document.getElementById('auth-status'), box = document.getElementById('auth-situacao');
+  if (!st || !box) return;
+  const cfg = await authStatus(sincronizar);
+  const eu = authUsuarioFb();
+  st.innerHTML = [
+    cfg.configurado ? '✅ Servidor pronto para o login seguro.' : '⚠️ Falta configurar a conta de serviço do Firebase na Vercel (FIREBASE_SERVICE_ACCOUNT). Até lá, vale o login antigo.',
+    eu ? '✅ Você entrou com o login seguro.' : (cfg.configurado ? '⚠️ Você entrou pelo login antigo. Saia e entre de novo para passar para o login seguro.' : ''),
+  ].filter(Boolean).map(t => `<div>${t}</div>`).join('');
+  if (!sincronizar) return;
+  if (!eu) { box.innerHTML = ''; return; }
+  box.innerHTML = '<span style="color:var(--gray-500);">Consultando…</span>';
+  try {
+    const { situacao } = await authApi('sincronizar');
+    const porId = new Map(situacao.map(x => [x.id, x]));
+    const dt = ms => ms ? new Date(ms).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : '';
+    const rot = { diretor: 'Direção', pedagoga: 'Pedagoga', professora: 'Professora', secretaria: 'Secretaria' };
+    const lista = [...db.usuarios].sort((a, b) => (a.nome || '').localeCompare(b.nome || ''));
+    const feitos = lista.filter(u => porId.get(String(u.id))?.migrado).length;
+    box.innerHTML = `<div style="font-weight:600;margin-bottom:6px;">${feitos} de ${lista.length} já passaram para o login seguro</div>
+      <table style="width:100%;border-collapse:collapse;font-size:13px;">
+        <tr style="text-align:left;color:var(--gray-500);"><th>Nome</th><th>Usuário</th><th>Perfil</th><th>Situação</th><th></th></tr>
+        ${lista.map(u => {
+          const x = porId.get(String(u.id));
+          const sit = x?.migrado
+            ? `✅ desde ${dt(x.criadoEm)}${x.ultimoLogin ? ` · último acesso ${dt(x.ultimoLogin)}` : ''}`
+            : '⏳ ainda não entrou';
+          return `<tr style="border-top:1px solid var(--gray-200);">
+            <td style="padding:5px 4px;">${escapeHtml(u.nome || '')}</td><td><code>${escapeHtml(u.usuario || '')}</code></td>
+            <td>${rot[u.papel] || escapeHtml(u.papel || '')}</td><td>${sit}</td>
+            <td style="text-align:right;"><button class="btn btn-secondary" style="padding:3px 8px;font-size:12px;" onclick="authSenhaProvisoria('${escapeHtml(String(u.id))}')">🔑 Senha provisória</button></td></tr>`;
+        }).join('')}
+      </table>`;
+  } catch (e) {
+    box.innerHTML = `<span style="color:var(--red);">❌ ${escapeHtml(e.message)}</span>`;
+  }
+}
+
+// Depois de editar alguém: senha nova vai para a conta segura; perfil/login são acertados
+function authDefinirSenhaOuAvisar(u, senha) {
+  if (!authUsuarioFb()) {
+    if (senha && _authCfg?.configurado) showToast('⚠️ Para a senha nova valer no login seguro, saia e entre de novo e defina a senha outra vez.', 8000);
+    return;
+  }
+  const feito = senha ? authDefinirSenha(u, senha) : Promise.resolve();
+  feito.then(() => setTimeout(() => authApi('sincronizar').catch(() => {}), 2500))
+    .catch(e => showToast('⚠️ Login seguro: ' + e.message, 8000));
+}
+
+async function authSenhaProvisoria(id) {
+  const u = db.usuarios.find(x => String(x.id) === String(id));
+  if (!u) return;
+  if (!confirm(`Criar uma senha provisória para ${u.nome}? A senha atual dessa pessoa deixa de valer.`)) return;
+  const senha = fdSenhaProvisoria();
+  try {
+    await authDefinirSenha(u, senha);
+    u.senha = hashPw(senha);
+    save();
+    logger.audit({ module: 'auth', action: 'senha-provisoria', message: `Senha provisória criada para ${u.nome}` });
+    alert(`Senha provisória de ${u.nome}\n\nUsuário: ${u.usuario}\nSenha: ${senha}\n\nAnote agora: ela não aparece de novo. Peça para a pessoa trocar no primeiro acesso.`);
+    authRenderSituacao(true);
+  } catch (e) {
+    alert('Não foi possível criar a senha: ' + e.message);
+  }
+}
+
+async function fazerLogin() {
   const usuario = document.getElementById('login-usuario').value.trim().toLowerCase();
   const senha   = document.getElementById('login-senha').value;
   const err     = document.getElementById('login-error');
-
-  const user = db.usuarios.find(u => u.usuario === usuario && u.senha === hashPw(senha));
-  if (!user) {
+  const btn     = document.querySelector('#login-overlay .btn-primary');
+  const falhar = msg => {
+    err.textContent = msg;
     err.style.display = 'block';
     document.getElementById('login-senha').value = '';
-    return;
+  };
+  if (!usuario || !senha) return falhar('Informe usuário e senha.');
+  if (btn) { btn.disabled = true; btn.dataset.txt = btn.dataset.txt || btn.textContent; btn.textContent = 'Entrando…'; }
+  let user = null;
+  try {
+    const res = await authEntrar(usuario, senha);
+    if (res === 'ok') {
+      const uid = authUsuarioFb()?.uid;
+      user = db.usuarios.find(u => String(u.id) === String(uid));
+      if (!user) { await firebase.auth().signOut().catch(() => {}); return falhar('Cadastro não encontrado. Fale com a direção.'); }
+    } else if (res === 'indisponivel') {
+      user = db.usuarios.find(u => u.usuario === usuario && u.senha === hashPw(senha));   // transição
+      if (!user) return falhar('Usuário ou senha incorretos.');
+    } else if (res === 'divergente') {
+      logger.warn({ module: 'auth', action: 'login-divergente', message: `Login seguro com senha diferente: ${usuario}` });
+      return falhar('Sua conta segura está com outra senha. Peça à direção uma senha provisória.');
+    } else if (res === 'bloqueado') {
+      return falhar('Muitas tentativas. Aguarde alguns minutos e tente de novo.');
+    } else {
+      return falhar('Usuário ou senha incorretos.');
+    }
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = btn.dataset.txt; }
   }
   err.style.display = 'none';
   currentUser = user;
   sessionStorage.setItem('ps_sess', JSON.stringify(user));
   document.getElementById('login-overlay').style.display = 'none';
-  logger.audit({ module: 'auth', action: 'login', message: `Login realizado: ${user.nome} (${user.papel})`, meta: { papel: user.papel } });
+  logger.audit({ module: 'auth', action: 'login', message: `Login realizado: ${user.nome} (${user.papel})`, meta: { papel: user.papel, seguro: !!authUsuarioFb() } });
   aplicarPapel();
 }
 
@@ -6157,7 +6329,7 @@ function fecharTrocarSenha() {
   document.getElementById('modal-senha').style.display = 'none';
 }
 
-function trocarSenha() {
+async function trocarSenha() {
   const atual    = document.getElementById('senha-atual').value;
   const nova     = document.getElementById('senha-nova').value;
   const confirma = document.getElementById('senha-confirma').value;
@@ -6165,9 +6337,17 @@ function trocarSenha() {
 
   const mostrarErro = msg => { erro.textContent = msg; erro.style.display = 'block'; };
 
-  if (hashPw(atual) !== currentUser.senha) { mostrarErro('Senha atual incorreta.'); return; }
+  const fu = authUsuarioFb();
+  if (!fu && hashPw(atual) !== currentUser.senha) { mostrarErro('Senha atual incorreta.'); return; }
   if (nova.length < 4)                      { mostrarErro('A nova senha precisa ter ao menos 4 caracteres.'); return; }
   if (nova !== confirma)                    { mostrarErro('As senhas não coincidem.'); return; }
+  if (fu) {
+    try {
+      await fu.reauthenticateWithCredential(firebase.auth.EmailAuthProvider.credential(fu.email, authSenha(atual)));
+    } catch (e) { mostrarErro('Senha atual incorreta.'); return; }
+    try { await fu.updatePassword(authSenha(nova)); }
+    catch (e) { mostrarErro('Não foi possível trocar a senha agora. Tente de novo.'); return; }
+  }
 
   const idx = db.usuarios.findIndex(u => u.id === currentUser.id);
   db.usuarios[idx].senha = hashPw(nova);
@@ -6181,6 +6361,7 @@ function trocarSenha() {
 
 function fazerLogout() {
   sessionStorage.removeItem('ps_fd_gtoken');
+  if (authUsuarioFb()) firebase.auth().signOut().catch(() => {});
   logger.audit({ module: 'auth', action: 'logout', message: `Logout: ${currentUser?.nome || 'desconhecido'} (${currentUser?.papel || ''})` });
   chatEncerrarSessao();     // conversas privadas nao podem sobreviver a troca de usuario
   document.getElementById('lembretes-popup')?.remove();
@@ -6228,6 +6409,8 @@ function aplicarPapel() {
   // Card de usuários dentro de config: só diretor
   const cardUsr = document.getElementById('card-usuarios');
   if (cardUsr) cardUsr.style.display = isDiretor ? '' : 'none';
+  const cardSeg = document.getElementById('card-login-seguro');
+  if (cardSeg) cardSeg.style.display = isDiretor ? '' : 'none';
   // Card de backup: só diretor
   const cardBkp = document.getElementById('card-backup');
   if (cardBkp) cardBkp.style.display = isDiretor ? '' : 'none';
@@ -6796,6 +6979,8 @@ function salvarEdicaoUsuario() {
   db.usuarios[idx].disciplina = papel === 'professora' ? (document.getElementById('edit-usr-disciplina')?.value || '') : '';
   delete db.usuarios[idx].turmaId;
   if (senha) db.usuarios[idx].senha = hashPw(senha);
+  const usrEditado = db.usuarios[idx];
+  authDefinirSenhaOuAvisar(usrEditado, senha);
 
   if (currentUser?.id === id) {
     currentUser = { ...db.usuarios[idx] };
@@ -6816,6 +7001,7 @@ function deleteUsuario(id) {
   const usr = db.usuarios.find(u => u.id === id);
   db.usuarios = db.usuarios.filter(u => u.id !== id);
   save();
+  if (authUsuarioFb()) authApi('desativar', { id: String(id) }).catch(e => showToast('⚠️ Login seguro: ' + e.message, 8000));
   logger.audit({ module: 'usuario', action: 'delete', message: `Usuário excluído: ${usr?.nome || id}`, before: { nome: usr?.nome, usuario: usr?.usuario, papel: usr?.papel } });
   renderUsuarios();
 }
@@ -6924,7 +7110,7 @@ function showTab(tab) {
   if (tab === 'hora-atividade') { renderHoraAtividade(); }
   if (tab === 'rotina')         { renderRotina(); }
   if (tab === 'atividades')     { renderAtividades(); }
-  if (tab === 'config')         { renderUsuarios(); atualizarStatusFdSync(); renderCardRegime(); renderCardSetores(); renderCardCotas(); renderCardReparoColecoes(); renderCardDocsFaltantes(); renderCardBackup(); renderCardArmazenamento(); aplicarTema(temaAtual()); }
+  if (tab === 'config')         { renderUsuarios(); atualizarStatusFdSync(); renderCardRegime(); renderCardSetores(); renderCardCotas(); renderCardReparoColecoes(); renderCardDocsFaltantes(); renderCardBackup(); renderCardArmazenamento(); aplicarTema(temaAtual()); if (currentUser?.papel === 'diretor') authRenderSituacao(!!authUsuarioFb()); }
   if (tab === 'ocorrencias')    { renderOcorrencias(); }
   if (tab === 'observacoes')    { popularSelectsObservacao(); renderObservacoes(); popularSelectPlano(); renderPlanoAcao(); }
   if (tab === 'orientacoes')    { popularSelectsOrientacao(); renderOrientacoes(); }
