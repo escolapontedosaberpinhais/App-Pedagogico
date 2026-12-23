@@ -5079,7 +5079,7 @@ window.addEventListener('unhandledrejection', evt => {
 // =====================================================================
 // STORAGE HELPERS
 // =====================================================================
-const APP_VERSION = 'v2.50.0';
+const APP_VERSION = 'v2.51.0';
 // Exibe a versão no header e no drawer
 (function(){
   const els = ['app-version-label','header-version'];
@@ -19038,6 +19038,29 @@ async function importarAlunosFinanceDesk(modo) {
 // ── Turmas e profissionais: prévia antes de aplicar ──────────────────────
 let _fdPlano = null;
 
+// Perfil sugerido pelo cargo no financeiro (a direção pode trocar antes de criar)
+function fdPapelSugerido(cargo) {
+  const c = _fdNorm(cargo);
+  if (/diretor|direcao/.test(c)) return 'diretor';
+  if (/coorden|pedagog/.test(c)) return 'pedagoga';
+  if (/secretar|administrativ/.test(c)) return 'secretaria';
+  return 'professora';
+}
+// Login a partir do primeiro nome, sem repetir um que já existe
+function fdLoginNovo(nome, usados) {
+  const base = (_fdNorm(String(nome || '').split(' ')[0]).replace(/[^a-z0-9]/g, '') || 'usuario').slice(0, 20);
+  let login = base, n = 2;
+  while (usados.has(login)) login = base + n++;
+  usados.add(login);
+  return login;
+}
+function fdSenhaProvisoria() {
+  const letras = 'abcdefghjkmnpqrstuvwxyz23456789';
+  const v = new Uint32Array(8);
+  crypto.getRandomValues(v);
+  return Array.from(v, x => letras[x % letras.length]).join('');
+}
+
 function fdMontarPlano(fdTurmas, fdFuncs) {
   const plano = { turmas: [], funcionarios: [], semUsuario: [], inativos: [], turmasSumidas: [] };
   const usadas = new Set();
@@ -19065,7 +19088,10 @@ function fdMontarPlano(fdTurmas, fdFuncs) {
     let como = 'vínculo';
     if (!u && f.email) { u = db.usuarios.find(x => !x.fdFuncId && !usuariosUsados.has(x.id) && x.email && x.email.toLowerCase() === String(f.email).toLowerCase()); como = 'e-mail'; }
     if (!u) { u = db.usuarios.find(x => !x.fdFuncId && !usuariosUsados.has(x.id) && _fdNorm(x.nome) === _fdNorm(f.nome)); como = 'nome'; }
-    if (!u) { if (f.ativo !== false) plano.semUsuario.push(f); return; }
+    if (!u) {
+      if (f.ativo !== false) plano.semUsuario.push({ fd: f, papel: fdPapelSugerido(f.cargo), turmasFd: (f.turma_ids || []).map(id => mapaTurma[id]).filter(Boolean) });
+      return;
+    }
     usuariosUsados.add(u.id);
     if (f.ativo === false) plano.inativos.push({ nome: u.nome, login: u.usuario });
     const turmasFd = (f.turma_ids || []).map(id => mapaTurma[id]).filter(Boolean);
@@ -19103,14 +19129,24 @@ function fdRenderPlano() {
     const turmas = x.turmasFd.map(id => String(id).startsWith('novo:') ? (p.turmas.find(t => 'novo:' + t.fd.id === id)?.fd.nome || '') : nomeTurma(id)).filter(Boolean);
     return `<li>${x.como === 'vínculo' ? '✔️' : '🔗'} <b>${escapeHtml(x.usuarioNome)}</b> = ${escapeHtml(x.fd.nome)}${x.fd.cargo ? ' · ' + escapeHtml(x.fd.cargo) : ''}${x.como !== 'vínculo' ? ` <span style="color:var(--gray-500);">(pelo ${x.como})</span>` : ''}${turmas.length ? ` · turmas: ${turmas.map(escapeHtml).join(', ')}` : ''}</li>`;
   });
-  const semTxt = p.semUsuario.map(f => `<li>${escapeHtml(f.nome)}${f.cargo ? ' · ' + escapeHtml(f.cargo) : ''}${f.email ? ' · ' + escapeHtml(f.email) : ''}</li>`);
+  const opcoesPapel = sel => [['professora', 'Professora'], ['pedagoga', 'Pedagoga'], ['secretaria', 'Secretaria'], ['diretor', 'Direção']]
+    .map(([v, r]) => `<option value="${v}"${v === sel ? ' selected' : ''}>${r}</option>`).join('');
+  const semTxt = p.semUsuario.map((x, i) => {
+    const f = x.fd;
+    return `<li style="list-style:none;margin-left:-18px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:3px 0;">
+      <label style="display:inline-flex;align-items:center;gap:6px;font-weight:500;cursor:pointer;">
+        <input type="checkbox" class="fd-criar" data-i="${i}"> ${escapeHtml(f.nome)}</label>
+      <span style="color:var(--gray-500);">${f.cargo ? escapeHtml(f.cargo) : ''}${f.email ? ' · ' + escapeHtml(f.email) : ''}</span>
+      <select class="fd-criar-papel" data-i="${i}" style="width:auto;padding:3px 6px;font-size:12.5px;">${opcoesPapel(x.papel)}</select>
+    </li>`;
+  });
   const inaTxt = p.inativos.map(u => `<li>${escapeHtml(u.nome)} (login ${escapeHtml(u.login || '')})</li>`);
   const sumTxt = p.turmasSumidas.map(n => `<li>${escapeHtml(n)}</li>`);
   el.innerHTML = `
     <div style="border:1px solid var(--gray-200);border-radius:10px;padding:12px 14px;margin-top:10px;font-size:13px;">
       <strong>🏷️ Turmas</strong>${li(tTxt)}
       <strong>👩‍🏫 Profissionais com usuário no app</strong>${li(fTxt)}
-      ${p.semUsuario.length ? `<strong>🆕 No financeiro, sem usuário aqui</strong> <span style="color:var(--gray-500);">(crie em Usuários, se precisarem entrar no app)</span>${li(semTxt)}` : ''}
+      ${p.semUsuario.length ? `<strong>🆕 No financeiro, sem usuário aqui</strong> <span style="color:var(--gray-500);">(marque só quem deve entrar no app; os demais não são criados)</span>${li(semTxt)}` : ''}
       ${p.inativos.length ? `<strong>⚠️ Inativos no financeiro</strong> <span style="color:var(--gray-500);">(o acesso continua; avalie excluir em Usuários)</span>${li(inaTxt)}` : ''}
       ${p.turmasSumidas.length ? `<strong>⚠️ Não existem mais no financeiro</strong> <span style="color:var(--gray-500);">(continuam aqui; nada é apagado)</span>${li(sumTxt)}` : ''}
       <div style="font-size:12px;color:var(--gray-500);margin:4px 0 10px;">As turmas da professora passam a seguir o financeiro; turmas que só existem aqui (ex.: contraturno) são mantidas. Quem não tem turma no financeiro fica como está.</div>
@@ -19154,12 +19190,35 @@ function fdAplicarSincronizacao() {
     }
     profs++;
   });
+  // Só quem a direção marcou ganha usuário, com senha provisória mostrada uma vez
+  const novos = [];
+  const usados = new Set((db.usuarios || []).map(u => u.usuario));
+  document.querySelectorAll('#fd-sync-plano .fd-criar:checked').forEach(cb => {
+    const x = p.semUsuario[Number(cb.dataset.i)];
+    if (!x) return;
+    const papel = document.querySelector(`#fd-sync-plano .fd-criar-papel[data-i="${cb.dataset.i}"]`)?.value || x.papel;
+    const senha = fdSenhaProvisoria();
+    const login = fdLoginNovo(x.fd.nome, usados);
+    const turmaIds = papel === 'professora' ? x.turmasFd.map(id => novoId[id] || id).filter(id => db.turmas.some(t => t.id === id)) : [];
+    db.usuarios.push({ id: uid(), nome: x.fd.nome, usuario: login, email: (x.fd.email || '').toLowerCase(), senha: hashPw(senha), papel, turmaIds, fdFuncId: x.fd.id, fdCargo: x.fd.cargo || '' });
+    novos.push({ nome: x.fd.nome, login, senha, papel });
+  });
   save();
-  logger.audit({ module: 'financedesk', action: 'sync-turmas-funcionarios', message: `FinanceDesk: ${criadas} turma(s) criada(s), ${ligadas} ligada(s), ${profs} profissional(is) vinculado(s)` });
+  logger.audit({ module: 'financedesk', action: 'sync-turmas-funcionarios', message: `FinanceDesk: ${criadas} turma(s) criada(s), ${ligadas} ligada(s), ${profs} profissional(is) vinculado(s), ${novos.length} usuário(s) criado(s)`, meta: { criados: novos.map(n => n.login) } });
   localStorage.setItem('ps_fd_cadastro_sync', String(Date.now()));
   _fdPlano = null;
   const el = document.getElementById('fd-sync-plano');
-  if (el) el.innerHTML = `<span style="color:var(--green);">✅ Pronto: ${criadas} turma(s) criada(s), ${ligadas} ligada(s), ${profs} profissional(is) vinculado(s).</span>`;
+  const rotPapel = { professora: 'Professora', pedagoga: 'Pedagoga', secretaria: 'Secretaria', diretor: 'Direção' };
+  const tabelaNovos = novos.length ? `
+    <div style="border:1px solid #fbbf24;background:#fffbeb;border-radius:10px;padding:12px 14px;margin-top:10px;color:#78350f;">
+      <strong>🆕 ${novos.length} usuário(s) criado(s)</strong>, anote agora: a senha provisória não aparece de novo.
+      <table style="width:100%;border-collapse:collapse;margin:8px 0;font-size:13px;">
+        <tr><th style="text-align:left;">Nome</th><th style="text-align:left;">Perfil</th><th style="text-align:left;">Usuário</th><th style="text-align:left;">Senha provisória</th></tr>
+        ${novos.map(n => `<tr><td>${escapeHtml(n.nome)}</td><td>${rotPapel[n.papel] || n.papel}</td><td><code>${escapeHtml(n.login)}</code></td><td><code>${escapeHtml(n.senha)}</code></td></tr>`).join('')}
+      </table>
+      <div style="font-size:12px;">Entregue a cada pessoa e peça para trocar a senha no primeiro acesso (🔑 Trocar senha, no rodapé do menu).</div>
+    </div>` : '';
+  if (el) el.innerHTML = `<span style="color:var(--green);">✅ Pronto: ${criadas} turma(s) criada(s), ${ligadas} ligada(s), ${profs} profissional(is) vinculado(s)${novos.length ? `, ${novos.length} usuário(s) criado(s)` : ''}.</span>${tabelaNovos}`;
   renderTurmas(); renderAlunos(); renderUsuarios(); populateSelects();
   showToast('✅ Turmas e profissionais sincronizados com o financeiro.');
 }
