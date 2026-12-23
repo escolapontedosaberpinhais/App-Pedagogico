@@ -5,6 +5,7 @@
 //      Primeiro login depois da atualização: confere a senha antiga e cria a
 //      conta segura com a MESMA senha e o perfil da pessoa. Só uma vez por
 //      pessoa: se a conta já existe, não mexe nela.
+// POST { acao:'perfil' }                (qualquer pessoa logada) acerta o próprio perfil
 // POST { acao:'senha', id, senha }      (só direção, com login seguro)
 //      Define a senha de alguém (cria a conta se ainda não existir).
 // POST { acao:'desativar', id }        (só direção) bloqueia a conta de quem foi excluído
@@ -65,6 +66,17 @@ export default async function handler(req, res) {
       await criarConta({ localId: String(u.id), email: emailDoLogin(u.usuario), password: senhaFirebase(senha), displayName: u.nome || u.usuario, emailVerified: true });
       await atualizarConta({ localId: String(u.id), customAttributes: claimsDe(u) });
       return res.status(200).json({ criado: true });
+    }
+
+    // A própria pessoa: acerta o perfil da conta com o que está no cadastro
+    if (acao === 'perfil') {
+      const auth = String(req.headers.authorization || '');
+      const eu = await verificarIdToken(auth.startsWith('Bearer ') ? auth.slice(7) : '');
+      if (!eu) return res.status(401).json({ erro: 'Entre de novo no app' });
+      const u = ((await lerDocApp('usuarios')) || []).find(x => String(x.id) === String(eu.sub));
+      if (!u) return res.status(404).json({ erro: 'Cadastro não encontrado' });
+      await atualizarConta({ localId: String(u.id), customAttributes: claimsDe(u) });
+      return res.status(200).json({ ok: true });
     }
 
     // Daqui para baixo: só a direção, com login seguro

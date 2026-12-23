@@ -1,0 +1,39 @@
+rules_version = '2';
+// Regras do banco do App Pedagógico.
+// Só entra quem tem login seguro COM perfil dado pelo servidor (api/auth.js).
+// Ter uma conta no Firebase, sozinho, não dá acesso a nada.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function papel() {
+      return request.auth == null ? '' : request.auth.token.get('papel', '');
+    }
+    function equipe() {
+      return papel() in ['diretor', 'pedagoga', 'professora', 'secretaria'];
+    }
+    function direcao() { return papel() == 'diretor'; }
+
+    match /appdata/{doc} {
+      // Leitura de um documento por vez (sem listar o banco inteiro)
+      function podeLer() {
+        return doc.matches('logs_.*') ? direcao()
+          : doc.matches('chatDM_.*') ? doc.matches('chatDM_(.*_)?' + request.auth.uid + '(_.*)?')
+          : doc.matches('dmInbox_.*') ? doc == 'dmInbox_' + request.auth.uid
+          : true;
+      }
+      function podeGravar() {
+        return doc == 'usuarios' ? direcao() && request.resource.data.data.size() > 0
+          : doc == 'lembretes' ? direcao()
+          : doc == 'manuais' ? papel() in ['diretor', 'pedagoga']
+          : doc == 'config' ? direcao() || (resource != null && request.resource.data.diff(resource.data)
+              .affectedKeys().hasOnly(['manutencao', 'cfgBackup']))
+          : doc.matches('chatDM_.*') ? doc.matches('chatDM_(.*_)?' + request.auth.uid + '(_.*)?')
+          : true;
+      }
+      allow get: if equipe() && podeLer();
+      allow create, update: if equipe() && podeGravar();
+      // Só fotos e arquivos de planejamento são apagados pelo app
+      allow delete: if equipe() && doc.matches('(plimg|planejfile)_.*');
+    }
+  }
+}

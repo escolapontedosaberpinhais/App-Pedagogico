@@ -2448,7 +2448,7 @@ function _listarPlanejamentos() {
     <div class="card-title">🔐 Login seguro</div>
     <div class="alert alert-info" style="margin-bottom:12px;">
       Cada pessoa passa para o login seguro sozinha, no primeiro acesso, com o mesmo usuário e senha de sempre.
-      Acompanhe aqui quem já passou. Quando todos tiverem passado, o banco de dados poderá ser fechado.
+      Acompanhe aqui quem já passou. Quando todos tiverem passado, feche o banco no Firebase com as regras novas.
     </div>
     <div id="auth-status" style="font-size:13.5px;margin-bottom:10px;"></div>
     <button class="btn btn-secondary" onclick="authRenderSituacao(true)">🔄 Atualizar situação</button>
@@ -4953,6 +4953,7 @@ const LoggerService = (() => {
 
   async function _flush() {
     if (_flushing || _queue.length === 0) return;
+    if (!_logado()) { if (_queue.length > 200) _queue.splice(0, _queue.length - 200); return; }   // espera o login
     _flushing = true;
     // Agrupa todos os itens da fila num único arrayUnion (uma só escrita)
     const batch = [..._queue];
@@ -4967,6 +4968,10 @@ const LoggerService = (() => {
     } catch (_) { /* nunca bloquear por falha de log */ }
     _flushing = false;
     if (_queue.length > 0) setTimeout(_flush, 0); // processa itens que chegaram durante o flush
+  }
+
+  function _logado() {
+    try { return !!firebase.auth().currentUser; } catch (_) { return false; }
   }
 
   function _enqueue(entry) {
@@ -5060,6 +5065,7 @@ const LoggerService = (() => {
     audit,
     timer,
     sanitize,
+    enviar: _flush,
     get sessionId() { return _sessionId; },
     get config()    { return { ...CFG }; },
   };
@@ -5091,7 +5097,7 @@ window.addEventListener('unhandledrejection', evt => {
 // =====================================================================
 // STORAGE HELPERS
 // =====================================================================
-const APP_VERSION = 'v2.52.1';
+const APP_VERSION = 'v2.53.0';
 // Exibe a versão no header e no drawer
 (function(){
   const els = ['app-version-label','header-version'];
@@ -5241,6 +5247,40 @@ firebase.initializeApp({
 const fstore = firebase.firestore();
 const FSREF  = (col) => fstore.collection('appdata').doc(col);
 
+// ── O que há no servidor, por documento ──────────────────────────────────────
+// Cada gravação envia só os documentos que mudaram neste aparelho. Antes, todo
+// "salvar" regravava o banco inteiro, inclusive a lista de usuários.
+const _srv = {};
+// Texto comparável: chaves em ordem (o Firestore devolve em ordem alfabética)
+function srvTexto(v) {
+  return JSON.stringify(v, (k, x) => (x && typeof x === 'object' && !Array.isArray(x))
+    ? Object.keys(x).sort().reduce((o, c) => { o[c] = x[c]; return o; }, {}) : x);
+}
+function srvMarcar(nome, data) { _srv[nome] = srvTexto(data); }
+function srvMudou(nome, data) {
+  const t = srvTexto(data);
+  if (_srv[nome] === undefined) return !(t === undefined || t === '[]' || t === '{}' || t === 'null');
+  return _srv[nome] !== t;
+}
+const SRV_COMPARADOS = new Set(['turmas', 'alunos', 'planejamentos', 'pareceres', 'avaliacoes', 'usuarios', 'notificacoes',
+  'horaAtividade', 'rotinas', 'atividades', 'ocorrencias', 'observacoes', 'orientacoes', 'marcosDesenvolvimento', 'impressoes',
+  'manuais', 'lembretes', 'agendaFormacao', 'calendariosEscolares', 'calendarioEscolar', 'diasSemAula', 'entregasPareceres']);
+function ouvirDoc(nome, cb) {
+  return FSREF(nome).onSnapshot(doc => {
+    if (doc.exists && SRV_COMPARADOS.has(nome)) srvMarcar(nome, doc.data().data);
+    cb(doc);
+  }, e => {
+    logger.warn({ module: 'sync', action: 'ouvinte', message: `Parou de receber ${nome}`, error: e });
+    if (e?.code === 'permission-denied' || e?.code === 'unauthenticated') avisarSessaoSemAcesso();
+  });
+}
+let _avisouSemAcesso = false;
+function avisarSessaoSemAcesso() {
+  if (_avisouSemAcesso || !currentUser) return;
+  _avisouSemAcesso = true;
+  showToast('🔒 Seu acesso precisa ser renovado. Clique em Sair e entre de novo.', 15000);
+}
+
 // ── Imagens de planejamento armazenadas FORA do documento principal ──────────
 // O Firestore limita cada documento a 1 MiB. Guardar fotos base64 dentro do
 // documento "planejamentos" estourava esse limite e travava TODAS as gravações
@@ -5293,7 +5333,10 @@ async function loadFromFirestore() {
     ];
     const _lidos = await Promise.all(_COLECOES.map(nome => FSREF(nome).get()));
     const _doc   = {};
-    _COLECOES.forEach((nome, i) => { _doc[nome] = _lidos[i]; });
+    _COLECOES.forEach((nome, i) => {
+      _doc[nome] = _lidos[i];
+      if (_lidos[i].exists && SRV_COMPARADOS.has(nome)) srvMarcar(nome, _lidos[i].data().data);
+    });
 
     const rT    = _doc.turmas,        rA    = _doc.alunos,
           rP    = _doc.planejamentos, rPar  = _doc.pareceres,
@@ -5693,7 +5736,7 @@ async function savePlanejamentosMerged() {
 
 function resubscribePlanejamentos() {
   if (_unsubPlanejamentos) { _unsubPlanejamentos(); _unsubPlanejamentos = null; }
-  _unsubPlanejamentos = FSREF('planejamentos').onSnapshot(doc => {
+  _unsubPlanejamentos = ouvirDoc('planejamentos', doc => {
     if (!doc.exists || doc.metadata.hasPendingWrites) return;
     let data = doc.data().data ?? [];
     // Filtra IDs que foram excluídos — mesmo que dispositivo antigo tente restaurá-los
@@ -5739,40 +5782,49 @@ function saveToFirestore() {
   if (!navigator.onLine) { marcarPendencia('Sem conexão — gravação adiada'); return; }
   SyncStatus.saving();
   const batch = fstore.batch();
-  batch.set(FSREF('turmas'),        { data: db.turmas });
-  batch.set(FSREF('alunos'),        { data: db.alunos });
+  const enviados = [];
+  const por = (nome, data, extra) => {
+    if (!srvMudou(nome, data)) return;
+    batch.set(FSREF(nome), Object.assign({ data }, extra));
+    enviados.push([nome, data]);
+  };
+  const papel = _authPapel || currentUser?.papel;   // o perfil que o banco confere
+  por('turmas', db.turmas);
+  por('alunos', db.alunos);
   // planejamentos e pareceres: gravados via merge transacional (fora do batch)
   // p/ não apagar criações concorrentes de outras usuárias — ver *Merged()
-  savePlanejamentosMerged();
-  savePareceresMerged();
-  batch.set(FSREF('avaliacoes'),    { data: db.avaliacoes });
-  if (_usuariosCarregado && db.usuarios.length > 0) batch.set(FSREF('usuarios'), { data: db.usuarios });
-  batch.set(FSREF('notificacoes'),  { data: db.notificacoes });
-  batch.set(FSREF('horaAtividade'), { data: db.horaAtividade });
-  if (_rotinasCarregadas)     batch.set(FSREF('rotinas'),     { data: db.rotinas });
-  if (_atividadesCarregadas)  batch.set(FSREF('atividades'),  { data: db.atividades });
-  if (_ocorrenciasCarregadas)   batch.set(FSREF('ocorrencias'),    { data: db.ocorrencias });
-  if (_observacoesCarregadas)   batch.set(FSREF('observacoes'),    { data: db.observacoes });
-  if (_orientacoesCarregadas)   batch.set(FSREF('orientacoes'),    { data: db.orientacoes });
-  if (_marcosCarregados)        batch.set(FSREF('marcosDesenvolvimento'), { data: db.marcosDesenvolvimento });
-  if (_impressoesCarregadas)    batch.set(FSREF('impressoes'),     { data: db.impressoes });
+  if (_planejPendentes.size || srvMudou('planejamentos', db.planejamentos)) savePlanejamentosMerged();
+  if (_parecerPendentes.size || srvMudou('pareceres', db.pareceres)) savePareceresMerged();
+  por('avaliacoes', db.avaliacoes);
+  // Usuários: só a direção grava (as regras do banco recusam os demais)
+  if (_usuariosCarregado && db.usuarios.length > 0 && papel === 'diretor') por('usuarios', db.usuarios);
+  por('notificacoes', db.notificacoes);
+  por('horaAtividade', db.horaAtividade);
+  if (_rotinasCarregadas)     por('rotinas', db.rotinas);
+  if (_atividadesCarregadas)  por('atividades', db.atividades);
+  if (_ocorrenciasCarregadas) por('ocorrencias', db.ocorrencias);
+  if (_observacoesCarregadas) por('observacoes', db.observacoes);
+  if (_orientacoesCarregadas) por('orientacoes', db.orientacoes);
+  if (_marcosCarregados)      por('marcosDesenvolvimento', db.marcosDesenvolvimento);
+  if (_impressoesCarregadas)  por('impressoes', db.impressoes);
   // Manuais: so quem edita grava (direcao e pedagoga), para uma copia desatualizada
   // de professora ou secretaria nunca apagar a edicao
-  if (_manuaisCarregados && (currentUser?.papel === 'diretor' || currentUser?.papel === 'pedagoga')) batch.set(FSREF('manuais'), { data: db.manuais });
+  if (_manuaisCarregados && (papel === 'diretor' || papel === 'pedagoga')) por('manuais', db.manuais);
   // Lembretes: mesma regra, so a direcao grava
-  if (_lembretesCarregados && currentUser?.papel === 'diretor') batch.set(FSREF('lembretes'), { data: db.lembretes });
-  if (_agendaFormacaoCarregada) batch.set(FSREF('agendaFormacao'), { data: db.agendaFormacao });
+  if (_lembretesCarregados && papel === 'diretor') por('lembretes', db.lembretes);
+  if (_agendaFormacaoCarregada) por('agendaFormacao', db.agendaFormacao);
   if (_calendarioEscolarCarregado) {
     if (db.calendarioEscolar) calGuardar(db.calendarioEscolar);
     if (calAnosSalvos().length) {
-      batch.set(FSREF('calendariosEscolares'), { data: db.calendariosEscolares });
+      por('calendariosEscolares', db.calendariosEscolares);
       const esp = calDoAno(calAnoEspelho());
-      if (esp) batch.set(FSREF('calendarioEscolar'), { data: esp, espelhoV2: true });
+      if (esp) por('calendarioEscolar', esp, { espelhoV2: true });
     }
   }
-  batch.set(FSREF('diasSemAula'), { data: db.diasSemAula });
-  batch.set(FSREF('entregasPareceres'), { data: db.entregasPareceres });
-  batch.commit()
+  por('diasSemAula', db.diasSemAula);
+  por('entregasPareceres', db.entregasPareceres);
+  enviados.forEach(([nome, data]) => srvMarcar(nome, data));
+  return batch.commit()
     .then(() => {
       // Só limpa a pendência se planejamentos/pareceres também confirmaram
       if (_planejPendentes.size === 0 && _parecerPendentes.size === 0) {
@@ -5782,6 +5834,13 @@ function saveToFirestore() {
     })
     .catch(e => {
       logger.error({ module: 'firestore', action: 'batch-commit', message: 'Erro ao commitar batch no Firestore', error: e });
+      if (e?.code === 'permission-denied' || e?.code === 'unauthenticated') {
+        // Recusado pelas regras: reenviar igual não adianta
+        SyncStatus.error();
+        showToast('⚠️ O servidor não aceitou esta gravação. Clique em Sair, entre de novo e repita. Se continuar, fale com a direção.', 12000);
+        return;
+      }
+      enviados.forEach(([nome]) => { delete _srv[nome]; });   // não chegou: envia de novo
       marcarPendencia('Falha ao gravar no servidor — será reenviado');
     });
 }
@@ -5812,7 +5871,7 @@ function setupSync() {
     // dados antigos por cima — esse mecanismo ressuscitava itens excluídos.
 
     db[field] = serverData;
-    LS.set(LS_KEYS[field] || ('ps_' + field), serverData);   // mantém LS sempre atualizado
+    LS.set(LS_KEYS[field] || ('ps_' + field), field === 'usuarios' ? semSenha(serverData) : serverData);   // mantém LS sempre atualizado
 
     // ── Atualiza currentUser quando db.usuarios muda ─────────────────────
     // Corrige sessões desatualizadas (ex: admin vincula turma após login)
@@ -5825,7 +5884,8 @@ function setupSync() {
                      || updated.papel !== currentUser.papel;
         if (changed) {
           currentUser = { ...updated };
-          sessionStorage.setItem('ps_sess', JSON.stringify(currentUser));
+          sessionStorage.setItem('ps_sess', JSON.stringify(semSenha([currentUser])[0]));
+          if (_authPapel && updated.papel !== _authPapel) authGarantirPerfil(updated.papel);
           logger.info({ module: 'sync', action: 'update-current-user', message: 'currentUser atualizado pelo Firestore', meta: { turmaIds: currentUser.turmaIds, papel: currentUser.papel } });
         }
       }
@@ -5837,10 +5897,10 @@ function setupSync() {
     refreshCurrentView();
   };
 
-  FSREF('turmas').onSnapshot(handle('turmas', []));
-  FSREF('alunos').onSnapshot(handle('alunos', []));
+  ouvirDoc('turmas', handle('turmas', []));
+  ouvirDoc('alunos', handle('alunos', []));
   resubscribePlanejamentos(); // listener gerenciável — pode ser desligado durante exclusão
-  FSREF('pareceres').onSnapshot(doc => {
+  ouvirDoc('pareceres', doc => {
     if (!doc.exists || doc.metadata.hasPendingWrites) return;
     let data = doc.data().data ?? [];
     // Filtra IDs excluídos — protege contra dispositivos que tentem restaurá-los
@@ -5867,17 +5927,17 @@ function setupSync() {
     LS.set('ps_pareceres', data);
     refreshCurrentView();
   });
-  FSREF('avaliacoes').onSnapshot(handle('avaliacoes', {}));
-  FSREF('usuarios').onSnapshot(handle('usuarios', []));
-  FSREF('horaAtividade').onSnapshot(handle('horaAtividade', []));
-  FSREF('diasSemAula').onSnapshot(handle('diasSemAula', []));
-  FSREF('entregasPareceres').onSnapshot((doc) => {
+  ouvirDoc('avaliacoes', handle('avaliacoes', {}));
+  ouvirDoc('usuarios', handle('usuarios', []));
+  ouvirDoc('horaAtividade', handle('horaAtividade', []));
+  ouvirDoc('diasSemAula', handle('diasSemAula', []));
+  ouvirDoc('entregasPareceres', (doc) => {
     if (!doc.exists || doc.metadata.hasPendingWrites) return;
     db.entregasPareceres = doc.data().data ?? { b1: '', b2: '', b3: '', b4: '' };
     LS.set('ps_entregas_pareceres', db.entregasPareceres);
     renderEntregasPareceres();
   });
-  FSREF('rotinas').onSnapshot((doc) => {
+  ouvirDoc('rotinas', (doc) => {
     if (doc.exists && !doc.metadata.hasPendingWrites) {
       db.rotinas = doc.data().data ?? [];
       _rotinasCarregadas = true;
@@ -5885,7 +5945,7 @@ function setupSync() {
       refreshCurrentView();
     }
   });
-  FSREF('atividades').onSnapshot((doc) => {
+  ouvirDoc('atividades', (doc) => {
     if (doc.exists && !doc.metadata.hasPendingWrites) {
       db.atividades = doc.data().data ?? [];
       _atividadesCarregadas = true;
@@ -5893,7 +5953,7 @@ function setupSync() {
       refreshCurrentView();
     }
   });
-  FSREF('ocorrencias').onSnapshot((doc) => {
+  ouvirDoc('ocorrencias', (doc) => {
     if (doc.exists && !doc.metadata.hasPendingWrites) {
       db.ocorrencias = doc.data().data ?? [];
       _ocorrenciasCarregadas = true;
@@ -5901,7 +5961,7 @@ function setupSync() {
       refreshCurrentView();
     }
   });
-  FSREF('impressoes').onSnapshot((doc) => {
+  ouvirDoc('impressoes', (doc) => {
     if (doc.exists && !doc.metadata.hasPendingWrites) {
       db.impressoes = doc.data().data ?? [];
       _impressoesCarregadas = true;
@@ -5909,7 +5969,7 @@ function setupSync() {
       refreshCurrentView();
     }
   });
-  FSREF('manuais').onSnapshot((doc) => {
+  ouvirDoc('manuais', (doc) => {
     if (doc.exists && !doc.metadata.hasPendingWrites) {
       db.manuais = doc.data().data ?? [];
       _manuaisCarregados = true;
@@ -5917,7 +5977,7 @@ function setupSync() {
       refreshCurrentView();
     }
   });
-  FSREF('lembretes').onSnapshot((doc) => {
+  ouvirDoc('lembretes', (doc) => {
     if (doc.exists && !doc.metadata.hasPendingWrites) {
       db.lembretes = doc.data().data ?? [];
       _lembretesCarregados = true;
@@ -5926,7 +5986,7 @@ function setupSync() {
       lembretesVerificar();
     }
   });
-  FSREF('observacoes').onSnapshot((doc) => {
+  ouvirDoc('observacoes', (doc) => {
     if (doc.exists && !doc.metadata.hasPendingWrites) {
       db.observacoes = doc.data().data ?? [];
       _observacoesCarregadas = true;
@@ -5934,7 +5994,7 @@ function setupSync() {
       refreshCurrentView();
     }
   });
-  FSREF('orientacoes').onSnapshot((doc) => {
+  ouvirDoc('orientacoes', (doc) => {
     if (doc.exists && !doc.metadata.hasPendingWrites) {
       db.orientacoes = doc.data().data ?? [];
       _orientacoesCarregadas = true;
@@ -5942,7 +6002,7 @@ function setupSync() {
       refreshCurrentView();
     }
   });
-  FSREF('agendaFormacao').onSnapshot((doc) => {
+  ouvirDoc('agendaFormacao', (doc) => {
     if (doc.exists && !doc.metadata.hasPendingWrites) {
       db.agendaFormacao = doc.data().data ?? [];
       _agendaFormacaoCarregada = true;
@@ -5950,7 +6010,7 @@ function setupSync() {
       refreshCurrentView();
     }
   });
-  FSREF('calendariosEscolares').onSnapshot((doc) => {
+  ouvirDoc('calendariosEscolares', (doc) => {
     if (doc.exists && !doc.metadata.hasPendingWrites) {
       db.calendariosEscolares = doc.data().data || {};
       _calendarioEscolarCarregado = true;
@@ -5960,7 +6020,7 @@ function setupSync() {
     }
   });
   // Documento antigo: só interessa o que uma versão anterior do app gravar
-  FSREF('calendarioEscolar').onSnapshot((doc) => {
+  ouvirDoc('calendarioEscolar', (doc) => {
     if (doc.exists && !doc.metadata.hasPendingWrites && _calendarioEscolarCarregado) {
       if (calIncorporarAntigo(doc.data())) {
         calSelecionarAno(calAnoExibido());
@@ -5969,7 +6029,7 @@ function setupSync() {
       }
     }
   });
-  FSREF('chatGeral').onSnapshot((doc) => {
+  ouvirDoc('chatGeral', (doc) => {
     if (!doc.metadata.hasPendingWrites) {
       db.chatGeral = doc.exists ? (doc.data().data ?? []) : [];
       _chatGeralCarregado = true;
@@ -5984,7 +6044,7 @@ function setupSync() {
       }
     }
   });
-  FSREF('notificacoes').onSnapshot((doc) => {
+  ouvirDoc('notificacoes', (doc) => {
     if (doc.exists && !doc.metadata.hasPendingWrites) {
       const novas = doc.data().data ?? [];
       const papel = currentUser?.papel;
@@ -6104,7 +6164,7 @@ function save() {
   LS.set('ps_planejamentos', db.planejamentos);
   LS.set('ps_pareceres', db.pareceres);
   LS.set('ps_avaliacoes', db.avaliacoes);
-  LS.set('ps_usuarios', db.usuarios);
+  LS.set('ps_usuarios', semSenha(db.usuarios));
   LS.set('ps_hora_atividade', db.horaAtividade);
   LS.set('ps_rotinas', db.rotinas);
   LS.set('ps_atividades', db.atividades);
@@ -6133,6 +6193,9 @@ function hashPw(s) {
   return h.toString(36);
 }
 
+// Lista de usuários sem o resumo antigo da senha (para guardar no aparelho)
+const semSenha = lista => (Array.isArray(lista) ? lista : []).map(({ senha, ...u }) => u);
+
 function getSession() {
   try { return JSON.parse(sessionStorage.getItem('ps_sess')); } catch { return null; }
 }
@@ -6141,10 +6204,11 @@ function getSession() {
 // LOGIN SEGURO (Firebase Authentication) — etapa 2, fase A
 // A conta segura de cada pessoa tem o id do cadastro (uid = usuario.id) e o
 // perfil guardado no servidor. Primeiro acesso: o servidor confere a senha
-// antiga e cria a conta com a mesma senha. Enquanto o servidor não estiver
-// configurado, vale o login antigo (transição).
+// antiga e cria a conta com a mesma senha. Os dados só são carregados depois
+// do login: o banco não responde a quem não entrou.
 // =====================================================================
 let _authCfg = null;
+let _authPapel = '';       // perfil gravado na conta segura (é o que o banco confere)
 // Por que o último acesso caiu no login antigo (aparece no cartão Login seguro)
 function authFalhou(etapa, detalhe) {
   try { sessionStorage.setItem('ps_auth_falha', `${etapa}: ${detalhe}`.slice(0, 300)); } catch (e) {}
@@ -6175,8 +6239,6 @@ if (authDisponivel()) {
 async function authEntrar(usuario, senha) {
   sessionStorage.removeItem('ps_auth_falha');
   if (!authDisponivel()) return authFalhou('navegador', 'o componente de login do Firebase não carregou');
-  // Consulta de novo se antes não estava configurado (a tela pode ter sido aberta antes)
-  if (!(await authStatus(!_authCfg?.configurado)).configurado) return authFalhou('servidor', 'login seguro não configurado');
   const auth = firebase.auth(), email = authEmail(usuario), pw = authSenha(senha);
   try { await auth.signInWithEmailAndPassword(email, pw); return 'ok'; }
   catch (e) {
@@ -6195,6 +6257,38 @@ async function authEntrar(usuario, senha) {
   if (j.jaMigrado) return 'divergente';   // senha antiga certa, mas a conta segura tem outra
   try { await auth.signInWithEmailAndPassword(email, pw); return 'ok'; }
   catch (e) { return authFalhou('entrada após criar a conta', e?.code || e?.message || 'erro'); }
+}
+
+// Espera o Firebase dizer se já há alguém logado nesta aba
+function authAguardar() {
+  if (!authDisponivel()) return Promise.resolve(null);
+  return new Promise(res => {
+    const t = setTimeout(() => res(authUsuarioFb()), 8000);
+    let parar = null;
+    parar = firebase.auth().onAuthStateChanged(u => { clearTimeout(t); res(u); setTimeout(() => parar && parar(), 0); });
+  });
+}
+// O perfil da conta precisa existir e bater com o cadastro
+async function authGarantirPerfil(esperado) {
+  const fu = authUsuarioFb();
+  if (!fu) return;
+  try {
+    _authPapel = (await fu.getIdTokenResult()).claims.papel || '';
+    if (_authPapel && (!esperado || esperado === _authPapel)) return;
+    _authPapel = (await fu.getIdTokenResult(true)).claims.papel || '';   // pode só estar vencido
+    if (_authPapel && (!esperado || esperado === _authPapel)) return;
+    await authApi('perfil');
+    _authPapel = (await fu.getIdTokenResult(true)).claims.papel || '';
+  } catch (e) {
+    logger.warn({ module: 'auth', action: 'perfil', message: 'Não foi possível conferir o perfil da conta', error: e });
+  }
+}
+// Volta para a tela de login do zero (limpa memória e ouvintes), com aviso
+async function authVoltarAoLogin(msg) {
+  try { await firebase.auth().signOut(); } catch (e) {}
+  sessionStorage.removeItem('ps_sess');
+  if (msg) sessionStorage.setItem('ps_login_msg', msg);
+  location.reload();
 }
 
 async function authApi(acao, dados = {}) {
@@ -6222,11 +6316,12 @@ async function authRenderSituacao(sincronizar) {
   if (!st || !box) return;
   const cfg = await authStatus(sincronizar);
   const eu = authUsuarioFb();
-  const falha = eu ? '' : sessionStorage.getItem('ps_auth_falha');
+  const fechado = await authBancoFechado();
   st.innerHTML = [
-    cfg.configurado ? '✅ Servidor pronto para o login seguro.' : '⚠️ Falta configurar a conta de serviço do Firebase na Vercel (FIREBASE_SERVICE_ACCOUNT). Até lá, vale o login antigo.',
-    eu ? '✅ Você entrou com o login seguro.' : (cfg.configurado ? '⚠️ Você entrou pelo login antigo. Saia e entre de novo para passar para o login seguro.' : ''),
-    falha ? `❌ Motivo na última tentativa: ${escapeHtml(falha)}` : '',
+    cfg.configurado ? '✅ Servidor pronto para o login seguro.' : '⚠️ Falta configurar a conta de serviço do Firebase na Vercel (FIREBASE_SERVICE_ACCOUNT). Sem ela, ninguém novo consegue entrar.',
+    eu ? '✅ Você entrou com o login seguro.' : '⚠️ Seu acesso venceu. Saia e entre de novo.',
+    fechado === true ? '🔒 Banco fechado: só quem entrou no app acessa os dados.'
+      : fechado === false ? '🔓 Banco ainda aberto: falta publicar as regras novas no Firebase.' : '',
   ].filter(Boolean).map(t => `<div>${t}</div>`).join('');
   if (!sincronizar) return;
   if (!eu) { box.innerHTML = ''; return; }
@@ -6239,6 +6334,9 @@ async function authRenderSituacao(sincronizar) {
     const lista = [...db.usuarios].sort((a, b) => (a.nome || '').localeCompare(b.nome || ''));
     const feitos = lista.filter(u => porId.get(String(u.id))?.migrado).length;
     box.innerHTML = `<div style="font-weight:600;margin-bottom:6px;">${feitos} de ${lista.length} já passaram para o login seguro</div>
+      ${feitos === lista.length && lista.some(u => u.senha) ? `<div style="border:1px solid var(--gray-200);border-radius:10px;padding:10px 12px;margin-bottom:8px;">
+        Todos já passaram. As senhas do jeito antigo ainda estão guardadas no banco e não servem para mais nada.
+        <button class="btn btn-secondary" style="margin-top:6px;" onclick="authApagarSenhasAntigas()">🧹 Apagar senhas antigas</button></div>` : ''}
       <table style="width:100%;border-collapse:collapse;font-size:13px;">
         <tr style="text-align:left;color:var(--gray-500);"><th>Nome</th><th>Usuário</th><th>Perfil</th><th>Situação</th><th></th></tr>
         ${lista.map(u => {
@@ -6257,12 +6355,40 @@ async function authRenderSituacao(sincronizar) {
   }
 }
 
+// Cria a conta segura de quem acabou de ser cadastrado; devolve quem falhou
+async function authCriarContas(lista) {
+  const falhas = [];
+  for (const { u, senha } of lista) {
+    try { if (!(await authDefinirSenha(u, senha))) throw new Error('entre de novo no app'); }
+    catch (e) { falhas.push(u.nome); logger.error({ module: 'auth', action: 'criar-conta', message: `Conta não criada: ${u.nome}`, error: e }); }
+  }
+  if (falhas.length) alert(`O cadastro foi salvo, mas a senha NÃO foi criada para: ${falhas.join(', ')}.\n\nVá em Configurações → Login seguro e use 🔑 Senha provisória.`);
+  return falhas;
+}
+
+// O banco já recusa quem não entrou? Pergunta por um documento que não existe:
+// aberto responde "não encontrado" (404); fechado responde "sem permissão" (403).
+async function authBancoFechado() {
+  try {
+    const o = firebase.app().options;
+    const r = await fetch(`https://firestore.googleapis.com/v1/projects/${o.projectId}/databases/(default)/documents/appdata/_teste_acesso?key=${o.apiKey}`, { cache: 'no-store' });
+    return r.status === 403 ? true : (r.status === 404 || r.ok) ? false : null;
+  } catch (e) { return null; }
+}
+
+// Com todos no login seguro, o resumo antigo das senhas não serve para mais nada
+function authApagarSenhasAntigas() {
+  if (!confirm('Apagar do banco as senhas guardadas do jeito antigo?\n\nNinguém perde o acesso: todos já usam o login seguro.')) return;
+  db.usuarios.forEach(u => { delete u.senha; });
+  save();
+  logger.audit({ module: 'auth', action: 'apagar-senhas-antigas', message: 'Senhas do formato antigo apagadas do banco' });
+  showToast('✅ Senhas antigas apagadas.');
+  authRenderSituacao(true);
+}
+
 // Depois de editar alguém: senha nova vai para a conta segura; perfil/login são acertados
 function authDefinirSenhaOuAvisar(u, senha) {
-  if (!authUsuarioFb()) {
-    if (senha && _authCfg?.configurado) showToast('⚠️ Para a senha nova valer no login seguro, saia e entre de novo e defina a senha outra vez.', 8000);
-    return;
-  }
+  if (!authUsuarioFb()) return;
   const feito = senha ? authDefinirSenha(u, senha) : Promise.resolve();
   feito.then(() => setTimeout(() => authApi('sincronizar').catch(() => {}), 2500))
     .catch(e => showToast('⚠️ Login seguro: ' + e.message, 8000));
@@ -6275,7 +6401,7 @@ async function authSenhaProvisoria(id) {
   const senha = fdSenhaProvisoria();
   try {
     await authDefinirSenha(u, senha);
-    u.senha = hashPw(senha);
+    delete u.senha;
     save();
     logger.audit({ module: 'auth', action: 'senha-provisoria', message: `Senha provisória criada para ${u.nome}` });
     alert(`Senha provisória de ${u.nome}\n\nUsuário: ${u.usuario}\nSenha: ${senha}\n\nAnote agora: ela não aparece de novo. Peça para a pessoa trocar no primeiro acesso.`);
@@ -6283,6 +6409,16 @@ async function authSenhaProvisoria(id) {
   } catch (e) {
     alert('Não foi possível criar a senha: ' + e.message);
   }
+}
+
+// Quem é, no cadastro, a pessoa que entrou com o login seguro
+function usuarioDaConta() {
+  const id = authUsuarioFb()?.uid;
+  if (!id) return null;
+  const u = db.usuarios.find(x => String(x.id) === String(id));
+  if (u) return u;
+  const sess = _firestoreOk ? null : getSession();   // sem internet: a sessão desta aba
+  return sess && String(sess.id) === String(id) ? sess : null;
 }
 
 async function fazerLogin() {
@@ -6300,27 +6436,27 @@ async function fazerLogin() {
   let user = null;
   try {
     const res = await authEntrar(usuario, senha);
-    if (res === 'ok') {
-      const uid = authUsuarioFb()?.uid;
-      user = db.usuarios.find(u => String(u.id) === String(uid));
-      if (!user) { await firebase.auth().signOut().catch(() => {}); return falhar('Cadastro não encontrado. Fale com a direção.'); }
-    } else if (res === 'indisponivel') {
-      user = db.usuarios.find(u => u.usuario === usuario && u.senha === hashPw(senha));   // transição
-      if (!user) return falhar('Usuário ou senha incorretos.');
-    } else if (res === 'divergente') {
-      logger.warn({ module: 'auth', action: 'login-divergente', message: `Login seguro com senha diferente: ${usuario}` });
-      return falhar('Sua conta segura está com outra senha. Peça à direção uma senha provisória.');
-    } else if (res === 'bloqueado') {
-      return falhar('Muitas tentativas. Aguarde alguns minutos e tente de novo.');
-    } else {
-      return falhar('Usuário ou senha incorretos.');
+    if (res === 'divergente') return falhar('Sua conta segura está com outra senha. Peça à direção uma senha provisória.');
+    if (res === 'bloqueado')  return falhar('Muitas tentativas. Aguarde alguns minutos e tente de novo.');
+    if (res === 'indisponivel') {
+      return falhar('Não foi possível entrar agora. Confira a internet e tente de novo. ('
+        + (sessionStorage.getItem('ps_auth_falha') || 'sem detalhe') + ')');
     }
+    if (res !== 'ok') return falhar('Usuário ou senha incorretos.');
+    if (btn) btn.textContent = 'Carregando dados…';
+    await iniciarDados();
+    user = usuarioDaConta();
+    if (!user) {
+      return authVoltarAoLogin(_firestoreOk ? 'Cadastro não encontrado. Fale com a direção.'
+        : 'Entrou, mas não consegui carregar os dados. Confira a internet e tente de novo.');
+    }
+    await authGarantirPerfil(user.papel);
   } finally {
     if (btn) { btn.disabled = false; btn.textContent = btn.dataset.txt; }
   }
   err.style.display = 'none';
   currentUser = user;
-  sessionStorage.setItem('ps_sess', JSON.stringify(user));
+  sessionStorage.setItem('ps_sess', JSON.stringify(semSenha([user])[0]));
   document.getElementById('login-overlay').style.display = 'none';
   logger.audit({ module: 'auth', action: 'login', message: `Login realizado: ${user.nome} (${user.papel})`, meta: { papel: user.papel, seguro: !!authUsuarioFb() } });
   aplicarPapel();
@@ -6348,39 +6484,32 @@ async function trocarSenha() {
   const mostrarErro = msg => { erro.textContent = msg; erro.style.display = 'block'; };
 
   const fu = authUsuarioFb();
-  if (!fu && hashPw(atual) !== currentUser.senha) { mostrarErro('Senha atual incorreta.'); return; }
+  if (!fu) { mostrarErro('Seu acesso venceu. Clique em Sair, entre de novo e repita.'); return; }
   if (nova.length < 4)                      { mostrarErro('A nova senha precisa ter ao menos 4 caracteres.'); return; }
   if (nova !== confirma)                    { mostrarErro('As senhas não coincidem.'); return; }
-  if (fu) {
-    try {
-      await fu.reauthenticateWithCredential(firebase.auth.EmailAuthProvider.credential(fu.email, authSenha(atual)));
-    } catch (e) { mostrarErro('Senha atual incorreta.'); return; }
-    try { await fu.updatePassword(authSenha(nova)); }
-    catch (e) { mostrarErro('Não foi possível trocar a senha agora. Tente de novo.'); return; }
-  }
-
-  const idx = db.usuarios.findIndex(u => u.id === currentUser.id);
-  db.usuarios[idx].senha = hashPw(nova);
-  currentUser.senha = hashPw(nova);
-  sessionStorage.setItem('ps_sess', JSON.stringify(currentUser));
-  save();
+  try {
+    await fu.reauthenticateWithCredential(firebase.auth.EmailAuthProvider.credential(fu.email, authSenha(atual)));
+  } catch (e) { mostrarErro('Senha atual incorreta.'); return; }
+  try { await fu.updatePassword(authSenha(nova)); }
+  catch (e) { mostrarErro('Não foi possível trocar a senha agora. Tente de novo.'); return; }
   logger.audit({ module: 'auth', action: 'change-password', message: `Senha alterada pelo usuário: ${currentUser.nome}` });
   fecharTrocarSenha();
   showToast('✅ Senha alterada com sucesso!');
 }
 
-function fazerLogout() {
+async function fazerLogout() {
+  if (_pendenteSync && !confirm('Há dados que ainda não chegaram ao servidor. Sair mesmo assim?')) return;
   sessionStorage.removeItem('ps_fd_gtoken');
-  if (authUsuarioFb()) firebase.auth().signOut().catch(() => {});
   logger.audit({ module: 'auth', action: 'logout', message: `Logout: ${currentUser?.nome || 'desconhecido'} (${currentUser?.papel || ''})` });
-  chatEncerrarSessao();     // conversas privadas nao podem sobreviver a troca de usuario
-  document.getElementById('lembretes-popup')?.remove();
-  currentUser = null;
-  sessionStorage.removeItem('ps_sess');
-  document.getElementById('login-overlay').style.display = 'flex';
-  document.getElementById('login-usuario').value = '';
-  document.getElementById('login-senha').value = '';
-  document.getElementById('header-user').style.display = 'none';
+  // Espera o que está a caminho do servidor (no máximo 5s) antes de encerrar o acesso
+  try {
+    await Promise.race([
+      (async () => { await logger.enviar(); if (fstore.waitForPendingWrites) await fstore.waitForPendingWrites(); })(),
+      new Promise(r => setTimeout(r, 5000)),
+    ]);
+  } catch (e) { /* sair mesmo assim */ }
+  _pendenteSync = false;
+  await authVoltarAoLogin('');   // recarrega: nada da pessoa anterior fica na memória
 }
 
 function aplicarPapel() {
@@ -6388,7 +6517,7 @@ function aplicarPapel() {
 
   // Subscription ao inbox de DMs — feito aqui pois currentUser já está definido
   if (_dmInboxUnsub) { _dmInboxUnsub(); _dmInboxUnsub = null; }
-  _dmInboxUnsub = FSREF('dmInbox_' + currentUser.id).onSnapshot((doc) => {
+  _dmInboxUnsub = ouvirDoc('dmInbox_' + currentUser.id, (doc) => {
     if (!doc.metadata.hasPendingWrites) {
       _dmInboxData = doc.exists ? (doc.data() || {}) : {};
       _dmRecontarNaoLidas();
@@ -6852,7 +6981,7 @@ function addUsuario() {
     alert('Já existe um usuário com esse login.'); return;
   }
   const disciplina = papel === 'professora' ? (document.getElementById('usr-disciplina')?.value || '') : '';
-  const novoUsuario = { id: uid(), nome, usuario: login, email, senha: hashPw(senha), papel, turmaIds, disciplina };
+  const novoUsuario = { id: uid(), nome, usuario: login, email, papel, turmaIds, disciplina };
   db.usuarios.push(novoUsuario);
   save();
   logger.audit({ module: 'usuario', action: 'create', message: `Usuário criado: ${nome} (${papel})`, after: { nome, usuario: login, papel, turmaIds } });
@@ -6862,7 +6991,7 @@ function addUsuario() {
   document.getElementById('usr-senha').value = '';
   if (document.getElementById('usr-disciplina')) document.getElementById('usr-disciplina').value = '';
   renderUsuarios();
-  showToast('Usuário criado!');
+  authCriarContas([{ u: novoUsuario, senha }]).then(falhas => { if (!falhas.length) showToast('✅ Usuário criado, já pode entrar.'); });
 }
 
 // Recupera contas apagadas varrendo o histórico que preserva o ID original do
@@ -6923,15 +7052,15 @@ function reconstruirUsuariosApagados() {
   const labelMap = { diretor: 'Diretor(a)', pedagoga: 'Pedagoga', secretaria: 'Secretaria', professora: 'Professora' };
   const lista = preview.map(p => `• ${p.nome} (${labelMap[p.papel] || p.papel}) — login: ${p.usuario}${p.fonteId ? '' : ' ⚠️ novo ID'}`).join('\n');
   const avisoIdNovo = preview.some(p => !p.fonteId) ? '\n\n⚠️ Usuários com "novo ID" foram encontrados em turmas/planejamentos mas sem ID original — o histórico não será revinculado automaticamente.' : '';
-  if (!confirm(`Encontrei ${preview.length} usuário(s) para recuperar:\n\n${lista}${avisoIdNovo}\n\nTodos receberão a senha temporária "escola2024". Recuperar agora?`)) return;
+  if (!confirm(`Encontrei ${preview.length} usuário(s) para recuperar:\n\n${lista}${avisoIdNovo}\n\nDepois, crie uma senha para cada um no cartão Login seguro (🔑 Senha provisória). Recuperar agora?`)) return;
   preview.forEach(p => {
     const id = p.fonteId ? p.id : uid();
-    db.usuarios.push({ id, nome: p.nome, usuario: p.usuario, email: '', senha: hashPw('escola2024'), papel: p.papel, turmaIds: [] });
+    db.usuarios.push({ id, nome: p.nome, usuario: p.usuario, email: '', papel: p.papel, turmaIds: [] });
   });
   save();
   logger.audit({ module: 'recovery', action: 'reconstruir-usuarios', message: `Recuperados ${preview.length} usuário(s) do histórico (chat/hora-atividade/turmas/planejamentos)`, meta: { total: preview.length } });
   renderUsuarios();
-  showToast(`✅ ${preview.length} usuário(s) recuperado(s)! Senha temporária: escola2024`);
+  showToast(`✅ ${preview.length} usuário(s) recuperado(s)! Crie a senha de cada um em Login seguro → 🔑 Senha provisória.`, 9000);
 }
 
 function abrirEditarUsuario(id) {
@@ -6988,13 +7117,13 @@ function salvarEdicaoUsuario() {
   db.usuarios[idx].turmaIds = turmaIds;
   db.usuarios[idx].disciplina = papel === 'professora' ? (document.getElementById('edit-usr-disciplina')?.value || '') : '';
   delete db.usuarios[idx].turmaId;
-  if (senha) db.usuarios[idx].senha = hashPw(senha);
+  if (senha) delete db.usuarios[idx].senha;   // a senha fica só na conta segura
   const usrEditado = db.usuarios[idx];
   authDefinirSenhaOuAvisar(usrEditado, senha);
 
   if (currentUser?.id === id) {
     currentUser = { ...db.usuarios[idx] };
-    sessionStorage.setItem('ps_sess', JSON.stringify(currentUser));
+    sessionStorage.setItem('ps_sess', JSON.stringify(semSenha([currentUser])[0]));
     document.getElementById('header-nome').textContent = currentUser.nome;
   }
 
@@ -8574,9 +8703,14 @@ async function resgatarLocaisNaoSincronizados() {
   }
 }
 
-// Init
-window.addEventListener('DOMContentLoaded', async () => {
-  // Carrega dados do Firestore
+// Carrega tudo do servidor. Só roda depois do login, uma vez por abertura.
+let _iniciarPromessa = null;
+function iniciarDados() {
+  if (!_iniciarPromessa) _iniciarPromessa = _iniciarDados();
+  return _iniciarPromessa;
+}
+async function _iniciarDados() {
+  await authGarantirPerfil();
   await loadFromFirestore();
   await migrarImagensPlanej();   // move fotos antigas para fora do doc principal (idempotente)
   await carregarDeletedIds();    // carrega IDs excluídos — proteção contra dispositivos antigos
@@ -8584,19 +8718,7 @@ window.addEventListener('DOMContentLoaded', async () => {
   await resgatarLocaisNaoSincronizados();  // reenvia o que ficou só no aparelho
   setupSync();
   await manutencaoAutomatica();   // conserta sozinho o que a troca de colecoes desarrumou
-  document.getElementById('loading-screen').style.display = 'none';
-
-  // Cria usuário diretor padrão APENAS numa primeira execução real —
-  // ou seja, quando o Firestore respondeu com sucesso E de fato não há
-  // nenhum usuário. Se o load falhou (_firestoreOk === false), NÃO cria
-  // nem grava: isso sobrescreveria a lista real de usuários no servidor.
-  if (_firestoreOk && db.usuarios.length === 0) {
-    db.usuarios.push({
-      id: uid(), nome: 'Diretor(a)', usuario: 'diretor',
-      senha: hashPw('escola2024'), papel: 'diretor', turmaIds: [],
-    });
-    save();
-  }
+  logger.enviar();                // o que foi registrado antes do login
 
   if (db.apiKey) {
     document.getElementById('gemini-key').value = db.apiKey;
@@ -8610,14 +8732,33 @@ window.addEventListener('DOMContentLoaded', async () => {
   updateCloudStatus(true);
 
   fdCarregarConfig();
+}
 
-  // Restaura sessão ou mostra login
-  const sess = getSession();
-  if (sess) {
-    currentUser = sess;
+// Init: primeiro o login, depois os dados
+window.addEventListener('DOMContentLoaded', async () => {
+  const carregando = document.getElementById('loading-screen');
+  LS.set('ps_usuarios', semSenha(LS.get('ps_usuarios', [])));   // apaga resumos de senha antigos do aparelho
+  const conta = await authAguardar();
+  const msg = sessionStorage.getItem('ps_login_msg');
+  sessionStorage.removeItem('ps_login_msg');
+  if (!conta) {
+    sessionStorage.removeItem('ps_sess');
+    carregando.style.display = 'none';
+    if (msg) { const err = document.getElementById('login-error'); err.textContent = msg; err.style.display = 'block'; }
+    return;
+  }
+  await iniciarDados();
+  const user = usuarioDaConta();
+  if (user) {
+    await authGarantirPerfil(user.papel);
+    currentUser = user;
+    sessionStorage.setItem('ps_sess', JSON.stringify(semSenha([user])[0]));
     document.getElementById('login-overlay').style.display = 'none';
     aplicarPapel();
+  } else if (_firestoreOk) {
+    return authVoltarAoLogin('Cadastro não encontrado. Fale com a direção.');
   }
+  carregando.style.display = 'none';
 });
 
 // =====================================================================
@@ -19018,6 +19159,7 @@ function fdApagarChaveLocal() {
   localStorage.removeItem('ps_financedesk_key');
   if (tinha || !fdApagarChaveLocal._feito) {
     fdApagarChaveLocal._feito = true;
+    if (_authPapel !== 'diretor') return;
     try {
       FSREF('config').set({ financeDeskApiKey: firebase.firestore.FieldValue.delete() }, { merge: true })
         .catch(e => logger.warn({ module: 'financedesk', action: 'apagar-chave', message: 'Erro ao apagar chave antiga', error: e }));
@@ -19396,10 +19538,11 @@ function fdAplicarSincronizacao() {
     const senha = fdSenhaProvisoria();
     const login = fdLoginNovo(x.fd.nome, usados);
     const turmaIds = papel === 'professora' ? x.turmasFd.map(id => novoId[id] || id).filter(id => db.turmas.some(t => t.id === id)) : [];
-    db.usuarios.push({ id: uid(), nome: x.fd.nome, usuario: login, email: (x.fd.email || '').toLowerCase(), senha: hashPw(senha), papel, turmaIds, fdFuncId: x.fd.id, fdCargo: x.fd.cargo || '' });
-    novos.push({ nome: x.fd.nome, login, senha, papel });
+    db.usuarios.push({ id: uid(), nome: x.fd.nome, usuario: login, email: (x.fd.email || '').toLowerCase(), papel, turmaIds, fdFuncId: x.fd.id, fdCargo: x.fd.cargo || '' });
+    novos.push({ nome: x.fd.nome, login, senha, papel, u: db.usuarios[db.usuarios.length - 1] });
   });
   save();
+  if (novos.length) authCriarContas(novos);
   logger.audit({ module: 'financedesk', action: 'sync-turmas-funcionarios', message: `FinanceDesk: ${criadas} turma(s) criada(s), ${ligadas} ligada(s), ${profs} profissional(is) vinculado(s), ${novos.length} usuário(s) criado(s)`, meta: { criados: novos.map(n => n.login) } });
   localStorage.setItem('ps_fd_cadastro_sync', String(Date.now()));
   _fdPlano = null;
@@ -20726,7 +20869,7 @@ function abrirChatDM(userId, nomeUsuario, papelUsuario) {
   document.getElementById('chat-dm-lista')?.closest('.chat-dm-layout')
     ?.classList.add('tela-cheia');
 
-  _chatDMUnsub = FSREF('chatDM_' + _chatDMAtivo.convId).onSnapshot(doc => {
+  _chatDMUnsub = ouvirDoc('chatDM_' + _chatDMAtivo.convId, doc => {
     if (!doc.metadata.hasPendingWrites) {
       _chatDMMsgs = doc.exists ? (doc.data().data ?? []) : [];
       const el = document.getElementById('chat-dm-msgs');
