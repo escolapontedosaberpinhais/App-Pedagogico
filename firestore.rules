@@ -25,6 +25,9 @@ service cloud.firestore {
         return doc == 'usuarios' ? direcao() && request.resource.data.data.size() > 0
           : doc == 'lembretes' ? direcao()
           : doc == 'manuais' ? papel() in ['diretor', 'pedagoga']
+          // Anos encerrados: guardar e completar, nunca esvaziar
+          : doc.matches('arq[0-9]+_.*') ? resource == null
+              || request.resource.data.data.size() >= resource.data.data.size()
           : doc == 'config' ? direcao() || (resource != null && request.resource.data.diff(resource.data)
               .affectedKeys().hasOnly(['manutencao', 'cfgBackup']))
           : doc.matches('chatDM_.*') ? doc.matches('chatDM_(.*_)?' + request.auth.uid + '(_.*)?')

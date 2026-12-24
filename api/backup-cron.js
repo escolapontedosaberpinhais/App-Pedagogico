@@ -44,6 +44,13 @@ const DOCS = [
   'calendariosEscolares', 'calendarioEscolar', 'manuais', 'lembretes',
 ];
 
+// Listas guardadas de cada ano encerrado (documentos arq<ano>_<nome>)
+const DOCS_ANO = [
+  'turmas', 'alunos', 'usuarios', 'planejamentos', 'pareceres', 'avaliacoes', 'horaAtividade', 'rotinas',
+  'ocorrencias', 'agendaFormacao', 'notificacoes', 'observacoes', 'orientacoes', 'impressoes',
+  'marcosDesenvolvimento', 'diasSemAula', 'entregasPareceres',
+];
+
 // Rótulos amigáveis para o resumo do conteúdo do backup
 const LABELS = {
   turmas:         'Turmas',
@@ -260,7 +267,10 @@ export default async function handler(req, res) {
 
     // 2. Ler todas as coleções do Firestore
     diag.etapa = 'ler Firestore';
-    const resultados = await Promise.allSettled(DOCS.map(d => lerDoc(d).then(v => ({ d, v }))));
+    // Anos letivos encerrados: cada um tem as suas próprias listas
+    const controle = await lerDoc('anoLetivo').catch(() => null);
+    const arquivo = (controle?.arquivados || []).flatMap(ano => DOCS_ANO.map(d => `arq${ano}_${d}`));
+    const resultados = await Promise.allSettled([...DOCS, 'anoLetivo', ...arquivo].map(d => lerDoc(d).then(v => ({ d, v }))));
     const backup = {
       exportadoEm: new Date().toISOString(),
       fonte:       'backup-automatico-vercel',

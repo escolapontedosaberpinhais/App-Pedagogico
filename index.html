@@ -1593,9 +1593,30 @@
   .par-grupo strong { font-size: 15px; color: var(--green-dark); }
   .par-grupo span { font-size: 12.5px; color: var(--gray-500); }
   .par-grupo b { color: #b45309; }
+
+  /* Consulta de ano anterior */
+  #consulta-faixa, #ano-faixa { align-items: center; justify-content: center; gap: 6px 14px; flex-wrap: wrap;
+    padding: 8px 16px; font-size: 14px; text-align: center; background: #92400e; color: #fff; }
+  #ano-faixa { background: #1D9E75; }
+  #consulta-faixa button, #ano-faixa button { background: #fff; color: #78350f; border: 0; border-radius: 6px;
+    padding: 6px 14px; font-size: 13px; font-weight: 700; cursor: pointer; }
+  #ano-faixa button { color: #0f6e50; }
+  body.consulta-ano #consulta-faixa { position: sticky; top: 0; z-index: 9000; }
+  @media print { #consulta-faixa, #ano-faixa { display: none !important; } }
 </style>
 </head>
 <body>
+
+<!-- CONSULTA DE ANO ANTERIOR -->
+<div id="consulta-faixa" role="status" style="display:none;">
+  <span>🔒 Consultando <strong id="consulta-faixa-ano"></strong>: só para ver e imprimir</span>
+  <button type="button" onclick="consultaSair()">Voltar para <span id="consulta-faixa-volta"></span></button>
+</div>
+<!-- VIRADA DO ANO COM O APP ABERTO -->
+<div id="ano-faixa" role="status" style="display:none;">
+  <span>🎉 Começou o ano letivo de <strong id="ano-faixa-ano"></strong></span>
+  <button type="button" onclick="location.reload()">Abrir</button>
+</div>
 
 <!-- BANNER NOVA VERSÃO -->
 <div id="version-banner" style="display:none;position:fixed;top:0;left:0;right:0;z-index:9999;background:#1D9E75;color:#fff;text-align:center;padding:10px 16px;font-size:14px;font-weight:500;box-shadow:0 2px 8px rgba(0,0,0,0.2);align-items:center;justify-content:center;gap:12px;">
@@ -1831,6 +1852,7 @@
     </button>
   </div>
   <div class="drawer-footer">
+    <div id="drawer-anos" style="display:none;"></div>
     <button class="drawer-key" onclick="fecharDrawer();abrirTrocarSenha();">&#x1F511; Trocar senha</button>
     <button class="drawer-logout" onclick="fazerLogout()">&#x1F6AA; Sair</button>
     <div style="text-align:center;font-size:11px;color:var(--gray-400);padding-top:4px;letter-spacing:.3px;">
@@ -5164,7 +5186,7 @@ window.addEventListener('unhandledrejection', evt => {
 // =====================================================================
 // STORAGE HELPERS
 // =====================================================================
-const APP_VERSION = 'v2.54.3';
+const APP_VERSION = 'v2.55.0';
 // Exibe a versão no header e no drawer
 (function(){
   const els = ['app-version-label','header-version'];
@@ -5179,6 +5201,7 @@ const APP_VERSION = 'v2.54.3';
       const res = await fetch('/api/version?_v=' + Date.now(), { cache: 'no-store' });
       if (!res.ok) return;
       const data = await res.json();
+      anoAvisarVirada(anoDoInstante(data.agora));
       if (data.version && data.version !== APP_VERSION) {
         _reloadPending = true;
         const banner = document.getElementById('version-banner');
@@ -5244,9 +5267,12 @@ const SyncStatus = (() => {
   };
 })();
 
+let _anoVigor = 0;          // ano letivo em vigor, segundo o servidor
+let _anoConsulta = 0;       // ano anterior aberto só para consulta (0 = uso normal)
+let _anosArquivados = [];   // anos já encerrados
 const LS = {
   get: (k, def = []) => { try { return JSON.parse(localStorage.getItem(k)) ?? def; } catch { return def; } },
-  set: (k, v) => localStorage.setItem(k, JSON.stringify(v)),
+  set: (k, v) => { if (!_anoConsulta) localStorage.setItem(k, JSON.stringify(v)); },   // consulta de ano anterior não mexe na cópia do aparelho
 };
 
 // ═══ TEMA ══════════════════════════════════════════════════════════════
@@ -5336,6 +5362,7 @@ function ouvirDoc(nome, cb) {
   return FSREF(nome).onSnapshot(doc => {
     if (doc.exists && SRV_COMPARADOS.has(nome)) srvMarcar(nome, doc.data().data);
     cb(doc);
+    anoVarrerRecebido(nome, doc);
   }, e => {
     logger.warn({ module: 'sync', action: 'ouvinte', message: `Parou de receber ${nome}`, error: e });
     if (e?.code === 'permission-denied' || e?.code === 'unauthenticated') avisarSessaoSemAcesso();
@@ -5837,6 +5864,7 @@ function resubscribePlanejamentos() {
 }
 
 function saveToFirestore() {
+  if (_anoConsulta) return;   // ano anterior: só leitura
   // TRAVA DE SEGURANÇA: nunca grava no Firestore antes de um carregamento
   // inicial bem-sucedido. Sem isso, um boot com falha de rede (que cai no
   // fallback do localStorage, possivelmente vazio) sobrescreveria TODAS as
@@ -6224,6 +6252,7 @@ let _ocEditandoId                 = null;
 let _formacaoEditandoId           = null;
 
 function save() {
+  if (_anoConsulta) { consultaRestaurar(); return; }
   // Backup local
   LS.set('ps_turmas', db.turmas);
   LS.set('ps_marcos_desenvolvimento', db.marcosDesenvolvimento);
@@ -6482,7 +6511,7 @@ async function authSenhaProvisoria(id) {
 function usuarioDaConta() {
   const id = authUsuarioFb()?.uid;
   if (!id) return null;
-  const u = db.usuarios.find(x => String(x.id) === String(id));
+  const u = (_usuariosVigentes || db.usuarios).find(x => String(x.id) === String(id));
   if (u) return u;
   const sess = _firestoreOk ? null : getSession();   // sem internet: a sessão desta aba
   return sess && String(sess.id) === String(id) ? sess : null;
@@ -6598,7 +6627,7 @@ function aplicarPapel() {
   });
 
   const _fab = document.getElementById('chat-fab');
-  if (_fab) _fab.style.display = '';
+  if (_fab) _fab.style.display = _anoConsulta ? 'none' : '';
 
   // Header
   const av = currentUser.nome.split(' ').map(w => w[0]).slice(0, 2).join('').toUpperCase();
@@ -7324,6 +7353,7 @@ function showTab(tab) {
   if (tab === 'orientacoes')    { popularSelectsOrientacao(); renderOrientacoes(); }
   if (tab === 'marcos')         { popularSelectsMarcos(); renderMarcos(); }
   if (tab === 'copias')         { popularSelectsCopias(); renderCopias(); }
+  if (tab === 'formacao')       { renderFormacao(); }
   if (tab === 'calendario')     { renderCalendario(); }
   if (tab === 'manuais')        { _manualLendoId = null; renderManuais(); }
   if (tab === 'lembretes')      { _lembreteEditando = null; renderLembretes(); }
@@ -7529,6 +7559,7 @@ function menuDirecao(ativo) {
       b.innerHTML = `${_MP_SVG(icone)}<span>${texto}</span>`;
     } else if (b.dataset.orig !== undefined) { b.innerHTML = b.dataset.orig; delete b.dataset.orig; }
   });
+  consultaMenu();
   const av = document.getElementById('drawer-avatar');
   if (av) {
     const nome = (currentUser?.nome || currentUser?.usuario || '').trim();
@@ -7598,7 +7629,9 @@ const REGIMES = {
 // registros ja feitos falando de bimestres num ano trimestral, e os prazos de
 // entrega sem correspondencia — por isso toda mudanca vale do ano seguinte em
 // diante, e o ano em curso fica travado.
-function anoLetivoAtual() { return new Date().getFullYear(); }
+// Em consulta vale o ano consultado; senão, o ano dado pelo servidor (o
+// relógio de um aparelho pode estar errado).
+function anoLetivoAtual() { return _anoConsulta || _anoVigor || new Date().getFullYear(); }
 function anoLetivoProximo() { return anoLetivoAtual() + 1; }
 
 // Regime de um ano especifico. Sem registro para aquele ano, herda o do ano
@@ -8810,6 +8843,335 @@ function getModel() {
   return localStorage.getItem('ps_gemini_model') || 'llama-3.3-70b-versatile';
 }
 
+// =====================================================================
+// ANO LETIVO — virada e consulta dos anos encerrados
+// Em 1º de janeiro (hora do SERVIDOR, horário de Brasília) o primeiro acesso
+// guarda o ano que terminou em documentos próprios (arq<ano>_<lista>) e as
+// listas em uso passam a ter só o ano novo. Cada lista é copiada e retirada
+// na MESMA transação: ou as duas coisas acontecem, ou nenhuma. Nada é apagado.
+// Turmas, usuários, banco de atividades, manuais, lembretes e chat continuam.
+// Alunos, avaliações e prazos começam vazios. As rotinas das turmas seguem
+// como ponto de partida.
+// =====================================================================
+let _usuariosVigentes = null;    // na consulta: o cadastro de hoje (quem está usando o app)
+let _consultaOriginal = '';      // na consulta: cópia fiel do ano, para desfazer mudança na tela
+let _alunosAnteriores = [];      // alunos dos anos encerrados
+
+// Listas em que cada registro tem data: campos olhados, em ordem
+const ANO_DATADAS = {
+  planejamentos: ['data', 'criadoEm'], pareceres: ['data', 'criadoEm'],
+  ocorrencias: ['dataHora', 'registradoEm'], observacoes: ['data', 'criadoEm'],
+  orientacoes: ['data', 'criadoEm'], impressoes: ['data', 'criadoEm'],
+  agendaFormacao: ['data', 'criadoEm'], diasSemAula: ['data'], notificacoes: ['criadoEm'],
+};
+const ANO_LISTAS = [...Object.keys(ANO_DATADAS), 'turmas', 'usuarios', 'marcosDesenvolvimento',
+  'alunos', 'avaliacoes', 'entregasPareceres', 'horaAtividade', 'rotinas'];
+const ANO_VAZIO = { avaliacoes: {}, entregasPareceres: { b1: '', b2: '', b3: '', b4: '' } };
+const arqNome = (ano, lista) => `arq${ano}_${lista}`;
+
+// Ano de um instante no horário de Brasília (UTC-3, sem horário de verão)
+function anoDoInstante(v) {
+  const t = v ? new Date(v).getTime() : NaN;
+  return Number.isFinite(t) ? new Date(t - 3 * 3600 * 1000).getUTCFullYear() : 0;
+}
+function anoDoRegistro(lista, r) {
+  for (const c of ANO_DATADAS[lista] || []) {
+    const v = r?.[c];
+    if (!v) continue;
+    // Data simples (2026-12-31) vale como está escrita; data com hora é um instante
+    const a = typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v) ? Number(v.slice(0, 4)) : anoDoInstante(v);
+    if (a > 2000) return a;
+  }
+  return 0;   // sem data
+}
+const anoEhPassado = (lista, r) => { const a = anoDoRegistro(lista, r); return a > 0 && a < _anoVigor; };
+
+async function anoDoServidor() {
+  try {
+    const c = new AbortController();
+    const t = setTimeout(() => c.abort(), 6000);
+    const res = await fetch('/api/version?_a=' + Date.now(), { cache: 'no-store', signal: c.signal });
+    clearTimeout(t);
+    return res.ok ? anoDoInstante((await res.json()).agora) : 0;
+  } catch (e) { return 0; }
+}
+
+// O que fica em uso e o que é guardado, na primeira vez de cada lista
+function anoSeparar(lista, dados, ano) {
+  if (ANO_DATADAS[lista]) {
+    const fica = [], vai = [];
+    // Sem data nenhuma, só pode ter sido criado antes da virada
+    (dados || []).forEach(r => (anoDoRegistro(lista, r) >= ano ? fica : vai).push(r));
+    return { fica, vai };
+  }
+  if (lista === 'turmas' || lista === 'marcosDesenvolvimento') return { vai: dados || [] };
+  if (lista === 'usuarios') {
+    // Só o que a consulta usa (quem era a professora de cada turma); sem senha nem e-mail
+    return { vai: (dados || []).map(({ senha, email, ...u }) => u) };
+  }
+  if (lista === 'alunos') return { fica: [], vai: dados || [] };
+  if (lista === 'avaliacoes') return { fica: {}, vai: dados || {} };
+  if (lista === 'entregasPareceres') {
+    const fica = { ...ANO_VAZIO.entregasPareceres };
+    Object.entries(dados || {}).forEach(([k, v]) => { if (Number(String(v).slice(0, 4)) >= ano) fica[k] = v; });
+    return { fica, vai: dados || {} };
+  }
+  if (lista === 'horaAtividade') {
+    return {
+      vai: (dados || []).map(h => ({ ...h, sessaoAtiva: null })),
+      // Carga e horários continuam; as sessões recomeçam
+      fica: (dados || []).map(h => ({ ...h,
+        registros: (h.registros || []).filter(r => Number(String(r.data || '').slice(-4)) >= ano),
+        cumprimento: (h.cumprimento || []).filter(c => Number(String(c.semana || '').slice(0, 4)) >= ano),
+        sessaoAtiva: h.sessaoAtiva && anoDoInstante(h.sessaoAtiva.inicio) >= ano ? h.sessaoAtiva : null,
+      })),
+    };
+  }
+  if (lista === 'rotinas') {
+    const todas = dados || [], chave = r => `${r.turmaId}|${r.tipo || 'diaria'}`;
+    const novas = todas.filter(r => Number(r.ano) >= ano), jaTem = new Set(novas.map(chave));
+    const antigas = todas.filter(r => !(Number(r.ano) >= ano));
+    const seguem = antigas.filter(r => (r.tipo || 'diaria') !== 'colonia' && !jaTem.has(chave(r)))
+      .map(r => ({ ...r, ano: String(ano) }));
+    return { fica: [...novas, ...seguem], vai: antigas };
+  }
+  return { vai: dados };
+}
+
+// Guarda uma lista. Repetir não estraga: o que já foi guardado não é refeito,
+// e registro atrasado de ano encerrado só é acrescentado.
+async function anoGuardarLista(lista, ano, extras) {
+  const refUso = FSREF(lista), refArq = FSREF(arqNome(ano - 1, lista));
+  return fstore.runTransaction(async (tx) => {
+    const [uso, arq] = [await tx.get(refUso), await tx.get(refArq)];
+    const dados = uso.exists ? uso.data().data : undefined;
+    if (!arq.exists) {
+      const { fica, vai } = anoSeparar(lista, dados, ano);
+      tx.set(refArq, { data: vai ?? [] });
+      if (uso.exists && fica !== undefined) tx.set(refUso, { data: fica });
+      return Array.isArray(vai) ? vai : [];
+    }
+    if (!ANO_DATADAS[lista]) return [];
+    const antigo = r => { const a = anoDoRegistro(lista, r); return a > 0 && a < ano; };
+    const vai = (dados || []).filter(antigo);
+    const guardados = arq.data().data || [];
+    const chave = r => String(r.id ?? srvTexto(r));
+    const ids = new Set(guardados.map(chave));
+    const novos = [...vai, ...(extras || [])].filter(r => !ids.has(chave(r)) && ids.add(chave(r)));
+    if (novos.length) tx.set(refArq, { data: [...novos, ...guardados] });
+    if (vai.length) tx.set(refUso, { data: dados.filter(r => !antigo(r)) });
+    return novos;
+  });
+}
+
+async function anoVirarSeFor() {
+  let controle = null;
+  try {
+    const [ano, doc] = await Promise.all([anoDoServidor(), FSREF('anoLetivo').get()]);
+    controle = doc.exists ? doc.data().data : null;
+    _anosArquivados = (controle?.arquivados || []).map(Number);
+    // Sem a hora do servidor não vira: um relógio errado não pode encerrar o ano
+    _anoVigor = Math.max(ano, Number(controle?.ano) || 0);
+    if (!ano) return;
+    if (!controle) {
+      // Primeiro uso desta versão: anota o ano em curso. Só há virada a partir daí,
+      // ou se já for 2027 (ninguém abriu o app nesta versão antes de 1º de janeiro).
+      if (ano < 2027) { await FSREF('anoLetivo').set({ data: { ano, arquivados: [] } }); return; }
+    } else if (Number(controle.ano) >= ano) return;
+    const inicio = Date.now();
+    await Promise.all(ANO_LISTAS.map(l => anoGuardarLista(l, ano)));
+    const arquivados = [...new Set([..._anosArquivados, ano - 1])].sort();
+    await FSREF('anoLetivo').set({ data: { ano, arquivados, em: new Date().toISOString() } });
+    _anosArquivados = arquivados;
+    logger.audit({ module: 'ano-letivo', action: 'virada', message: `Ano letivo ${ano} iniciado; ${ano - 1} guardado para consulta`, meta: { ms: Date.now() - inicio } });
+  } catch (e) {
+    // O que já foi guardado está certo; o próximo acesso continua de onde parou
+    logger.error({ module: 'ano-letivo', action: 'virada', message: 'Virada do ano não concluída; será retomada no próximo acesso', error: e });
+  }
+}
+
+// Registro de ano encerrado que reapareceu na lista em uso (aparelho que
+// estava sem internet, versão antiga aberta, data digitada do ano passado)
+async function anoVarrer(lista) {
+  const novos = await anoGuardarLista(lista, _anoVigor);
+  const eu = [currentUser?.nome, currentUser?.usuario, currentUser?.login].filter(Boolean);
+  const meus = novos.filter(r => eu.includes(r.criadoPor) || eu.includes(r.registradoPor)).length;
+  if (meus) showToast(`🗂️ Registro com data de ${_anoVigor - 1}: foi guardado na consulta de ${_anoVigor - 1}.`, 8000);
+}
+const anoTemVarredura = lista => !_anoConsulta && !!ANO_DATADAS[lista] && _anosArquivados.includes(_anoVigor - 1);
+async function anoVarrerCarregado() {
+  if (!_firestoreOk) return;
+  await Promise.all(Object.keys(ANO_DATADAS).map(async lista => {
+    if (!anoTemVarredura(lista) || !(db[lista] || []).some(r => anoEhPassado(lista, r))) return;
+    try {
+      await anoVarrer(lista);
+      db[lista] = db[lista].filter(r => !anoEhPassado(lista, r));
+      srvMarcar(lista, db[lista]);
+    } catch (e) { logger.warn({ module: 'ano-letivo', action: 'varrer', message: `Não guardou os atrasados de ${lista}`, error: e }); }
+  }));
+}
+const _anoVarrendo = new Set();
+function anoVarrerRecebido(lista, doc) {
+  if (!anoTemVarredura(lista) || _anoVarrendo.has(lista) || !doc.exists || doc.metadata.hasPendingWrites) return;
+  if (!(doc.data().data || []).some(r => anoEhPassado(lista, r))) return;
+  _anoVarrendo.add(lista);
+  anoVarrer(lista)
+    .catch(e => logger.warn({ module: 'ano-letivo', action: 'varrer', message: `Não guardou os atrasados de ${lista}`, error: e }))
+    .finally(() => _anoVarrendo.delete(lista));
+}
+// Do que só existia neste aparelho, guarda o que é de ano encerrado e devolve o resto
+async function anoGuardarAtrasados(lista, itens) {
+  if (!anoTemVarredura(lista)) return itens;
+  const velhos = itens.filter(r => anoEhPassado(lista, r));
+  if (!velhos.length) return itens;
+  try { await anoGuardarLista(lista, _anoVigor, velhos); }
+  catch (e) { return itens; }   // sem servidor agora: segue o reenvio normal, e a varredura guarda depois
+  return itens.filter(r => !anoEhPassado(lista, r));
+}
+
+// O app ficou aberto na passagem do ano
+function anoAvisarVirada(ano) {
+  if (!ano || !_anoVigor || ano <= _anoVigor) return;
+  document.getElementById('ano-faixa-ano').textContent = ano;
+  document.getElementById('ano-faixa').style.display = 'flex';
+}
+
+// Criança que já estudou aqui volta com o mesmo código: os marcos do
+// desenvolvimento são da criança, não do ano. Só com vínculo do financeiro
+// ou nome E nascimento iguais.
+let _alunosAntPromessa = null;
+function alunosAnterioresCarregar() {
+  if (!_anosArquivados.length || _anoConsulta) return Promise.resolve();
+  if (!_alunosAntPromessa) {
+    _alunosAntPromessa = Promise.all([..._anosArquivados].reverse().map(a => FSREF(arqNome(a, 'alunos')).get()))
+      .then(ds => { _alunosAnteriores = ds.flatMap(d => (d.exists ? d.data().data || [] : [])); })
+      .catch(() => { _alunosAntPromessa = null; });
+  }
+  return _alunosAntPromessa;
+}
+function alunoIdAnterior(nome, nasc, fdId) {
+  const n = _fdNorm(nome);
+  const a = (fdId && _alunosAnteriores.find(x => x.fdId === fdId))
+    || (nasc && _alunosAnteriores.find(x => x.nasc === nasc && _fdNorm(x.nome) === n));
+  return a && !db.alunos.some(x => String(x.id) === String(a.id)) ? a.id : '';
+}
+
+// ── Consulta de um ano encerrado (direção e pedagoga) ───────────────────────
+// Vale só para esta abertura: o pedido é apagado assim que é lido, então
+// recarregar ou abrir o app de novo volta sempre ao ano em vigor.
+const _consultaPedida = (() => {
+  try { const a = Number(sessionStorage.getItem('ps_ano_consulta')); sessionStorage.removeItem('ps_ano_consulta'); return a || 0; }
+  catch (e) { return 0; }
+})();
+const consultaPode = papel => papel === 'diretor' || papel === 'pedagoga';
+function consultaIr(ano) {
+  if (!consultaPode(currentUser?.papel) || !_anosArquivados.includes(Number(ano))) return;
+  sessionStorage.setItem('ps_ano_consulta', String(ano));
+  location.reload();
+}
+function consultaSair() { location.reload(); }
+
+function consultaMenu() {
+  const el = document.getElementById('drawer-anos');
+  if (!el) return;
+  const mostrar = consultaPode(currentUser?.papel) && (_anosArquivados.length || _anoConsulta);
+  el.style.display = mostrar ? '' : 'none';
+  el.innerHTML = !mostrar ? '' : _anoConsulta
+    ? `<button type="button" onclick="consultaSair()">↩️ Voltar para ${_anoVigor}</button>`
+    : [..._anosArquivados].reverse().map(a => `<button type="button" onclick="consultaIr(${a})">🗂️ Consultar ${a}</button>`).join('');
+}
+
+async function consultaAbrir() {
+  const ano = _consultaPedida;
+  if (!ano || !_firestoreOk || !_anosArquivados.includes(ano)) return false;
+  const eu = usuarioDaConta();
+  if (!consultaPode(eu?.papel)) return false;
+  try {
+    const docs = await Promise.all(ANO_LISTAS.map(l => FSREF(arqNome(ano, l)).get()));
+    if (docs.some(d => !d.exists)) throw new Error('arquivo incompleto');
+    _usuariosVigentes = db.usuarios;
+    ANO_LISTAS.forEach((l, i) => { db[l] = docs[i].data().data; });
+  } catch (e) {
+    logger.error({ module: 'ano-letivo', action: 'consulta', message: `Não abriu a consulta de ${ano}`, error: e });
+    setTimeout(() => showToast(`⚠️ Não consegui abrir ${ano}. Tente de novo.`, 7000), 800);
+    if (_usuariosVigentes) location.reload();   // nunca seguir com os anos misturados
+    return false;
+  }
+  _anoConsulta = ano;
+  calSelecionarAno(ano);
+  _consultaOriginal = JSON.stringify(consultaListas().map(l => [l, db[l]]));
+  consultaTravar();
+  document.body.classList.add('consulta-ano');
+  document.getElementById('consulta-faixa-ano').textContent = ano;
+  document.getElementById('consulta-faixa-volta').textContent = _anoVigor;
+  document.getElementById('consulta-faixa').style.display = 'flex';
+  const mes = document.getElementById('cop-mes');
+  if (mes) mes.value = `${ano}-12`;
+  return true;
+}
+const consultaListas = () => [...ANO_LISTAS, 'calendariosEscolares', 'atividades', 'manuais'];
+function consultaRestaurar() {
+  JSON.parse(_consultaOriginal).forEach(([l, d]) => { db[l] = d; });
+  calSelecionarAno(_anoConsulta);
+}
+
+// Botões e campos que alteram dados (pelo começo do nome da função)
+const CONSULTA_ALTERA = ['add', 'adicionar', 'analisarVinculo', 'aplicar', 'aprovar', 'calAbrir', 'calAjustar', 'calCriar',
+  'calExcluir', 'calRedividir', 'calSalvar', 'concluir', 'confirmarRestauracao', 'delete', 'devolver', 'diagForce', 'dsaToggle',
+  'editar', 'encerrarHa', 'enviar', 'escreverManual', 'excluir', 'fdAplicar', 'fdEnviar', 'fdPrevisualizar', 'gerarDocs',
+  'gerarParecer', 'haDeletar', 'haSalvar', 'haToggle', 'importar', 'iniciarHa', 'lembrete', 'limparForm', 'manualAbrirEditor',
+  'manualAlternarPub', 'manualExcluir', 'manualGerar', 'marcarImpresso', 'marcarLida', 'marcarTodas', 'obsDarNota', 'onToggleMarco',
+  'openAtividadeForm', 'profEnviar', 'recuperar', 'reconstruir', 'reenviar', 'remover', 'renomear', 'reparar', 'restaurar',
+  'rotinaAdd', 'rotinaAno', 'rotinaInserir', 'rotinaRemove', 'salvar', 'subir', 'toggleCorrigido', 'toggleParecerCorrigido',
+  'toggleProntoImpressao', 'abrirTrocarSenha', 'toggleChatPanel', 'togglePainelNotif'];
+function consultaTravar() {
+  // 1. Tela: some com os botões que alteram e desliga os campos que gravam ao mudar
+  const sel = a => CONSULTA_ALTERA.flatMap(f => [`^="${f}`, `*=";${f}`, `*="; ${f}`].map(x => `body.consulta-ano [${a}${x}"]`)).join(',');
+  const st = document.createElement('style');
+  st.textContent = `${sel('onclick')},body.consulta-ano #btn-config-icon,body.consulta-ano #dnav-lembretes,
+    body.consulta-ano #rotina-card-editor,body.consulta-ano .consulta-some{display:none!important}
+    body.consulta-ano #av-tbody :is(input,select){pointer-events:none}
+    ${sel('onchange')}{pointer-events:none;opacity:.7}`;
+  document.head.appendChild(st);
+  // Formulários de registro novo não servem na consulta
+  document.querySelectorAll('.section .card').forEach(c => {
+    const t = c.querySelector('.card-title')?.textContent || '';
+    if (/Nov[oa] (Aluno|planejamento|Ocorrência|observação|orientação|Atividade)|Suba o arquivo|Lançar solicitação|Desenvolvimento do Aluno/i.test(t)
+      || (/Selecionar Aluno/.test(t) && c.closest('#tab-pareceres'))) c.classList.add('consulta-some');
+  });
+  const re = new RegExp(`(^|;)\\s*(${CONSULTA_ALTERA.join('|')})`);
+  const altera = el => re.test(el.getAttribute('onclick') || '') || re.test(el.getAttribute('onchange') || '');
+  ['click', 'change', 'keydown'].forEach(tipo => document.addEventListener(tipo, e => {
+    if (tipo === 'keydown' && e.key !== 'Enter' && e.key !== ' ') return;
+    for (let el = e.target; el && el.getAttribute; el = el.parentElement) {
+      if (!altera(el)) continue;
+      e.preventDefault(); e.stopImmediatePropagation();
+      showToast(`🔒 ${_anoConsulta} é só para consulta.`, 4000);
+      return;
+    }
+  }, true));
+  // 2. Banco: nenhuma gravação passa, venha de onde vier (só o registro de auditoria)
+  const recusa = () => Promise.reject(Object.assign(new Error(`${_anoConsulta} é só para consulta`), { code: 'consulta' }));
+  const colecao = fstore.collection.bind(fstore);
+  fstore.collection = nome => {
+    const c = colecao(nome);
+    return { doc: id => {
+      const ref = c.doc(id);
+      if (/^logs_/.test(id)) return ref;
+      return { id, get: (...a) => ref.get(...a), onSnapshot: (...a) => ref.onSnapshot(...a), set: recusa, update: recusa, delete: recusa };
+    } };
+  };
+  fstore.runTransaction = recusa;
+  fstore.batch = () => ({ set() {}, update() {}, delete() {}, commit: recusa });
+  // 3. Fora do banco: Google Drive, contas de acesso e financeiro
+  const buscar = window.fetch.bind(window);
+  window.fetch = (url, op) => {
+    const u = String(url?.url || url), post = !/^(GET|HEAD)$/i.test(op?.method || 'GET');
+    if ((post && ((appsScriptUrl && u.startsWith(appsScriptUrl)) || u.startsWith('/api/auth'))) || (u.startsWith(FINANCEDESK_PROXY_URL) && !/recurso=config/.test(u))) return recusa();
+    return buscar(url, op);
+  };
+}
+
 // ── RESGATE DE ITENS QUE FICARAM SÓ NO APARELHO ──────────────────────────────
 // Versões antigas descartavam a gravação em silêncio quando o carregamento
 // inicial falhava: a professora via o planejamento/parecer na tela, mas ele
@@ -8825,9 +9187,10 @@ async function resgatarLocaisNaoSincronizados() {
     const lsPl = LS.get('ps_planejamentos', []);
     if (Array.isArray(lsPl) && lsPl.length) {
       const idsServidor = new Set(db.planejamentos.map(p => String(p.id)));
-      const faltando = lsPl.filter(p =>
+      let faltando = lsPl.filter(p =>
         p && p.id && !idsServidor.has(String(p.id)) && !_planejDeletedIds.has(String(p.id))
       );
+      faltando = await anoGuardarAtrasados('planejamentos', faltando);   // o que é de ano encerrado vai para o arquivo
       if (faltando.length) {
         db.planejamentos.unshift(...faltando);
         faltando.forEach(p => _planejPendentes.add(String(p.id)));
@@ -8838,9 +9201,10 @@ async function resgatarLocaisNaoSincronizados() {
     const lsPar = LS.get('ps_pareceres', []);
     if (Array.isArray(lsPar) && lsPar.length) {
       const idsServidor = new Set(db.pareceres.map(p => String(p.id)));
-      const faltando = lsPar.filter(p =>
+      let faltando = lsPar.filter(p =>
         p && p.id && !idsServidor.has(String(p.id)) && !_parecerDeletedIds.has(String(p.id))
       );
+      faltando = await anoGuardarAtrasados('pareceres', faltando);   // o que é de ano encerrado vai para o arquivo
       if (faltando.length) {
         db.pareceres.unshift(...faltando);
         faltando.forEach(p => _parecerPendentes.add(String(p.id)));
@@ -8866,13 +9230,19 @@ function iniciarDados() {
 }
 async function _iniciarDados() {
   await authGarantirPerfil();
+  await anoVirarSeFor();         // 1º de janeiro: guarda o ano que terminou antes de carregar
   await loadFromFirestore();
   await migrarImagensPlanej();   // move fotos antigas para fora do doc principal (idempotente)
   await carregarDeletedIds();    // carrega IDs excluídos — proteção contra dispositivos antigos
   await carregarParecerDeletedIds(); // idem para pareceres
-  await resgatarLocaisNaoSincronizados();  // reenvia o que ficou só no aparelho
-  setupSync();
-  await manutencaoAutomatica();   // conserta sozinho o que a troca de colecoes desarrumou
+  const consultando = await consultaAbrir();   // direção/pedagoga pediram um ano anterior
+  if (!consultando) {
+    await anoVarrerCarregado();
+    await resgatarLocaisNaoSincronizados();  // reenvia o que ficou só no aparelho
+    setupSync();
+    await manutencaoAutomatica();   // conserta sozinho o que a troca de colecoes desarrumou
+    alunosAnterioresCarregar();
+  }
   logger.enviar();                // o que foi registrado antes do login
 
   if (db.apiKey) {
@@ -9225,7 +9595,7 @@ function addAluno() {
   // Verifica duplicidade
   const existe = db.alunos.find(a => a.turmaId === turmaId && a.nome.toLowerCase() === nome.toLowerCase());
   if (existe) { showToast('⚠️ Já existe um aluno com esse nome nessa turma.'); return; }
-  const novoAluno = { id: uid(), turmaId, nome, nasc };
+  const novoAluno = { id: alunoIdAnterior(nome, nasc) || uid(), turmaId, nome, nasc };
   db.alunos.push(novoAluno);
   save();
   const turmaNome = db.turmas.find(t => t.id === turmaId)?.nome || turmaId;
@@ -11639,6 +12009,11 @@ function lerArquivoBackup(input) {
         input.value = '';
         return;
       }
+      if (_anosArquivados.includes(anoDoInstante(data._meta?.geradoEm))) {
+        showToast(`⚠️ Este backup é de ${anoDoInstante(data._meta.geradoEm)}, um ano já encerrado. Restaurar agora misturaria os anos.`, 9000);
+        input.value = '';
+        return;
+      }
       _backupPendente = data;
       // Monta preview
       const linhas = [
@@ -13300,6 +13675,7 @@ function lembretesMostrar(itens, modoTeste) {
 
 // Confere se ha algo a mostrar agora (no login, a cada 30 min e quando os dados mudam)
 function lembretesVerificar() {
+  if (_anoConsulta) return;
   if (!currentUser) return;
   if (document.getElementById('lembretes-popup')) return;   // nao empilha pop-ups
   const itens = lembretesPendentes();
@@ -19469,6 +19845,8 @@ function fdTurmaLocal(fdTurmaId, fdTurmaNome) {
 // existia aqui com o mesmo nome na mesma turma é vinculado, não duplicado.
 async function importarAlunosFinanceDesk(modo) {
   const manual = modo !== 'auto';
+  // Ano novo com a lista vazia: a primeira importação é feita pela escola, não sozinha
+  if (_anoConsulta || (!manual && !db.alunos.length && _anosArquivados.length)) return;
   await fdCarregarConfig();
   if (!fdAtivo()) {
     if (manual) showToast('⚠️ A chave do financeiro ainda não foi cadastrada no servidor (Vercel).');
@@ -19488,6 +19866,7 @@ async function importarAlunosFinanceDesk(modo) {
       if (lote.length < limite) break;
       pagina++;
     }
+    await alunosAnterioresCarregar();
     let adicionados = 0, atualizados = 0, vinculados = 0, semTurma = 0, maiorCursor = cursor;
     for (const a of todos) {
       if (a.atualizado_em && (!maiorCursor || a.atualizado_em > maiorCursor)) maiorCursor = a.atualizado_em;
@@ -19505,7 +19884,7 @@ async function importarAlunosFinanceDesk(modo) {
         continue;
       }
       if (!turma) { semTurma++; continue; }
-      db.alunos.push({ id: uid(), fdId: a.id || '', turmaId: turma.id, nome: a.nome, nasc: a.data_nascimento || '' });
+      db.alunos.push({ id: alunoIdAnterior(a.nome, a.data_nascimento, a.id) || uid(), fdId: a.id || '', turmaId: turma.id, nome: a.nome, nasc: a.data_nascimento || '' });
       adicionados++;
     }
     if (adicionados || atualizados || vinculados) { save(); renderAlunos(); renderTurmas(); populateSelects(); }
@@ -19828,6 +20207,7 @@ function atualizarStatusFdSync() {
 }
 
 async function autoSyncFinanceDesk() {
+  if (_anoConsulta) return;
   await fdCarregarConfig();
   // Automático só com login do Google já feito nesta sessão (não abre janela)
   if (!fdAtivo() || !fdTokenAtual()) return;
@@ -20244,6 +20624,7 @@ function dadosParaBackup() {
 let _backupEmCurso = false;
 
 async function backupParaDrive(silencioso) {
+  if (_anoConsulta) return;
   if (!appsScriptUrl) {
     if (!silencioso) showToast('⚠️ Conecte o Google Drive primeiro (Passo 2 acima).');
     return;
@@ -21833,7 +22214,9 @@ function calPopularAnos() {
   const sel = document.getElementById('cal-ano');
   if (!sel) return;
   const atual = anoLetivoAtual();
-  const anos = [...new Set([...calAnosSalvos(), atual - 1, atual, atual + 1, atual + 2])].sort((a, b) => a - b);
+  // Ano encerrado só aparece na consulta; na consulta, só ele
+  const anos = _anoConsulta ? [_anoConsulta]
+    : [...new Set([...calAnosSalvos(), atual, atual + 1, atual + 2])].filter(a => a >= atual).sort((a, b) => a - b);
   const valor = Number(sel.dataset.escolhido || 0) || calAnoExibido();
   sel.innerHTML = anos.map(a => `<option value="${a}">${a}${calDoAno(a) ? '' : ' (sem calendário)'}</option>`).join('');
   sel.value = String(anos.includes(valor) ? valor : atual);
