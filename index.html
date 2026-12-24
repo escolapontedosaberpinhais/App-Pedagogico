@@ -2,6 +2,43 @@
 <html lang="pt-BR">
 <head>
 <meta charset="UTF-8">
+<script>
+  /* Endereco antigo -> novo. Feito aqui, e nao no vercel.json, por dois motivos:
+     o backup agendado chama /api no endereco da Vercel e nao segue
+     redirecionamento, e o rascunho e a agenda mensal ficam so no aparelho —
+     cada endereco tem o seu armazenamento, entao eles precisam ir junto.
+     Vao depois do #, que nao e enviado ao servidor. Os enderecos de teste
+     (previews) nao entram. Para abrir o antigo mesmo assim: ?antigo=1 */
+  (function () {
+    var NOVO = 'https://pedagogico.gerenciaeps.com.br';
+    var ANTIGO = /^https:\/\/app-pedagogico(-aktu)?\.vercel\.app(\/|$)/;
+    var LEVAR = /^ps_(pl_rascunho|tema|agenda_mensal_[\w-]+)$/;
+    var MARCA = '#ps-mudanca=';
+    try {
+      if (ANTIGO.test(location.origin) && !/[?&]antigo=1(&|$)/.test(location.search) && navigator.onLine !== false) {
+        var itens = {}, tem = false;
+        try {
+          for (var i = 0; i < localStorage.length; i++) {
+            var k = localStorage.key(i);
+            if (LEVAR.test(k)) { itens[k] = localStorage.getItem(k); tem = true; }
+          }
+        } catch (e) {}
+        document.documentElement.style.display = 'none';
+        location.replace(NOVO + location.pathname + location.search + (tem ? MARCA + encodeURIComponent(JSON.stringify(itens)) : ''));
+      } else if (location.hash.indexOf(MARCA) === 0) {
+        var texto = location.hash.slice(MARCA.length);
+        history.replaceState(null, '', location.pathname + location.search);
+        // so aceita de quem veio mesmo do endereco antigo, e nunca por cima do que ja existe
+        if (ANTIGO.test(document.referrer)) {
+          var veio = JSON.parse(decodeURIComponent(texto));
+          Object.keys(veio).forEach(function (k) {
+            if (LEVAR.test(k) && typeof veio[k] === 'string' && localStorage.getItem(k) === null) localStorage.setItem(k, veio[k]);
+          });
+        }
+      }
+    } catch (e) {}
+  })();
+</script>
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
 <meta http-equiv="Pragma" content="no-cache">
@@ -4923,7 +4960,7 @@ const LoggerService = (() => {
     maxPayloadChars:    parseInt(localStorage.getItem('LOG_MAX_PAYLOAD')         || '500',  10),
     env: (() => {
       if (location.hostname === 'localhost' || location.hostname === '127.0.0.1') return 'development';
-      if (location.hostname.includes('vercel.app')) return 'production';
+      if (location.hostname.includes('vercel.app') || location.hostname.endsWith('gerenciaeps.com.br')) return 'production';
       return 'unknown';
     })(),
   };
@@ -5127,7 +5164,7 @@ window.addEventListener('unhandledrejection', evt => {
 // =====================================================================
 // STORAGE HELPERS
 // =====================================================================
-const APP_VERSION = 'v2.54.1';
+const APP_VERSION = 'v2.54.2';
 // Exibe a versão no header e no drawer
 (function(){
   const els = ['app-version-label','header-version'];
