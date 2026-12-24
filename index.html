@@ -4332,8 +4332,8 @@ function _listarPlanejamentos() {
 <div id="chat-panel" class="chat-panel">
   <div class="chat-panel-header">
     <div class="chat-panel-tabs">
-      <button class="chat-tab-btn active" id="chat-tab-geral" onclick="chatSubView('geral')">💬 Geral</button>
-      <button class="chat-tab-btn" id="chat-tab-dm" onclick="chatSubView('dm')">📩 Diretas</button>
+      <button class="chat-tab-btn active" id="chat-tab-geral" onclick="chatSubView('geral')">💬 Geral<span class="chat-badge" id="chat-badge-geral" style="display:none;"></span></button>
+      <button class="chat-tab-btn" id="chat-tab-dm" onclick="chatSubView('dm')">📩 Diretas<span class="chat-badge" id="chat-badge-dm" style="display:none;"></span></button>
     </div>
     <button class="chat-panel-close" onclick="fecharChatPanel()" title="Fechar">✕</button>
   </div>
@@ -5164,7 +5164,7 @@ window.addEventListener('unhandledrejection', evt => {
 // =====================================================================
 // STORAGE HELPERS
 // =====================================================================
-const APP_VERSION = 'v2.54.2';
+const APP_VERSION = 'v2.54.3';
 // Exibe a versão no header e no drawer
 (function(){
   const els = ['app-version-label','header-version'];
@@ -6585,13 +6585,16 @@ function aplicarPapel() {
   // Subscription ao inbox de DMs — feito aqui pois currentUser já está definido
   if (_dmInboxUnsub) { _dmInboxUnsub(); _dmInboxUnsub = null; }
   _dmInboxUnsub = ouvirDoc('dmInbox_' + currentUser.id, (doc) => {
-    if (!doc.metadata.hasPendingWrites) {
-      _dmInboxData = doc.exists ? (doc.data() || {}) : {};
-      _dmRecontarNaoLidas();
-      chatAtualizarBadge();
-      const panel = document.getElementById('chat-panel');
-      if (panel?.classList.contains('open') && _chatSubView === 'dm') renderListaConversas();
-    }
+    // Sem olhar hasPendingWrites: o proprio "lido" e gravado neste documento, e um
+    // aviso que chegasse junto com essa gravacao seria ignorado e nao voltaria.
+    const { _lido, ...avisos } = doc.exists ? (doc.data() || {}) : {};
+    _dmInboxData = avisos;
+    // O que veio do cache pode estar vazio: so o servidor diz se ja ha registro
+    if (!doc.metadata.fromCache || _lido) chatReceberLido(_lido);
+    // O aviso chega depois da mensagem: com a conversa aberta na tela, ja foi lido
+    if (_chatDMAtivo && chatPainelAberto()) chatMarcarVisto('dm');
+    chatAtualizarBadge();
+    if (chatPainelAberto() && _chatSubView === 'dm') renderListaConversas();
   });
 
   const _fab = document.getElementById('chat-fab');
@@ -20812,37 +20815,72 @@ function _chatMsgHtml(msg) {
   </div>`;
 }
 
-// Reconta as conversas nao lidas a partir do inbox. Antes o contador era
-// decrementado "na mao" ao abrir uma conversa, o que dessincronizava do estado
-// real (abrir uma conversa ja lida diminuia o total assim mesmo).
-function _dmRecontarNaoLidas() {
-  const meuId = currentUser?.id;
-  _dmNaoLidas = Object.entries(_dmInboxData || {}).filter(([convId, ts]) => {
-    if (_chatDMAtivo && _chatDMAtivo.convId === convId) return false;
-    if (!Number.isFinite(Number(ts))) return false;
-    // Uma conversa cujo outro participante nao esta mais na lista nunca poderia
-    // ser aberta — e o contador ficaria vermelho para sempre, sem nada que o
-    // usuario pudesse fazer. Entradas orfas nao contam.
-    const partes = String(convId).split('_');
-    const outro = partes.find(x => x && x !== meuId);
-    if (!outro || !(db.usuarios || []).some(u => String(u.id) === outro)) return false;
-    const seen = parseInt(localStorage.getItem('dm_read_' + convId) || '0', 10);
-    return Number(ts) > seen;
-  }).length;
-  return _dmNaoLidas;
+// ── O que ja foi lido ────────────────────────────────────────────────────────
+// Fica no banco, no campo _lido da caixa da propria pessoa (dmInbox_<id>), para
+// valer em qualquer aparelho e depois de sair e entrar. Antes ficava so no
+// navegador e com a hora do aparelho: trocar de aparelho, ou um relogio poucos
+// segundos atrasado, trazia o aviso vermelho de volta.
+// Cada valor e o carimbo da ultima mensagem vista: { geral: ts, <conversa>: ts }.
+let _chatLido = {};          // o que vale agora
+let _chatLidoServidor = null; // o que o banco ja tem; null = ainda nao respondeu
+
+const _chatChaveLido = () => 'ps_lido_' + currentUser.id;
+const chatPainelAberto = () => !!document.getElementById('chat-panel')?.classList.contains('open');
+const _chatMaisRecente = msgs => (msgs || []).reduce((m, x) => Math.max(m, Number(x.criadoEm) || 0), 0);
+
+function chatReceberLido(doServidor) {
+  if (!currentUser) return;
+  let local = {};
+  try { local = JSON.parse(localStorage.getItem(_chatChaveLido())) || {}; } catch(e) {}
+  // Primeira vez nesta versao: aproveita o que este navegador ja tinha anotado
+  if (!doServidor && !Object.keys(local).length) {
+    try {
+      local.geral = Number(localStorage.getItem('chat_seen_geral')) || 0;
+      Object.keys(_dmInboxData).forEach(c => { local[c] = Number(localStorage.getItem('dm_read_' + c)) || 0; });
+    } catch(e) {}
+  }
+  _chatLidoServidor = { ...(doServidor || {}) };
+  [local, _chatLidoServidor].forEach(o => Object.entries(o).forEach(([k, v]) => {
+    if (Number(v) > (_chatLido[k] || 0)) _chatLido[k] = Number(v);
+  }));
+  _chatGravarLido();
 }
 
-// Saida de emergencia: zera todas as conversas de uma vez. Sem isso, uma
-// notificacao presa so sairia apagando dados do navegador.
+function _chatGravarLido() {
+  if (!currentUser) return;
+  try { localStorage.setItem(_chatChaveLido(), JSON.stringify(_chatLido)); } catch(e) {}
+  if (!_chatLidoServidor) return;   // vai junto quando o banco responder
+  const novo = {};
+  Object.entries(_chatLido).forEach(([k, v]) => { if (v > (_chatLidoServidor[k] || 0)) novo[k] = v; });
+  if (!Object.keys(novo).length) return;
+  Object.assign(_chatLidoServidor, novo);
+  FSREF('dmInbox_' + currentUser.id).set({ _lido: novo }, { merge: true })
+    .catch(e => logger.warn({ module: 'chat', action: 'gravar-lido', message: 'Não gravou o que foi lido no chat', error: e }));
+}
+
+function _chatAnotarLido(chave, ts) {
+  if (!(ts > (_chatLido[chave] || 0))) return;
+  _chatLido[chave] = ts;
+  _chatGravarLido();
+}
+
+const _dmTemNaoLida = convId => (Number(_dmInboxData[convId]) || 0) > (_chatLido[convId] || 0);
+// Mesmas pessoas da lista de conversas: um aviso de quem foi desativado nao
+// aparece na lista, entao contar deixaria o vermelho preso sem ter o que abrir.
+const _chatOutros = () => (db.usuarios || []).filter(u => u.id !== currentUser?.id && u.ativo !== false);
+
+function _dmRecontarNaoLidas() {
+  _dmNaoLidas = _chatOutros().filter(u => _dmTemNaoLida(_chatConvId(currentUser?.id, u.id))).length;
+  return _dmNaoLidas;
+}
+function _chatGeralNaoLidas() {
+  const visto = _chatLido.geral || 0;
+  return (db.chatGeral || []).filter(m => m.criadoEm > visto && m.autorId !== currentUser?.id).length;
+}
+
 function dmMarcarTudoLido() {
-  // O inbox guarda o carimbo da ultima mensagem de cada conversa; usamos ele
-  // proprio como piso, para cobrir tambem quem gravou com relogio adiantado.
-  Object.entries(_dmInboxData || {}).forEach(([convId, ts]) => {
-    const alvo = Math.max(Date.now(), (Number(ts) || 0) + 1);
-    try { localStorage.setItem('dm_read_' + convId, alvo); } catch(e) {}
-  });
-  try { localStorage.setItem('chat_seen_geral', _tsVisto(db.chatGeral)); } catch(e) {}
-  _dmRecontarNaoLidas();
+  Object.entries(_dmInboxData).forEach(([convId, ts]) => _chatAnotarLido(convId, Number(ts) || 0));
+  _chatAnotarLido('geral', _chatMaisRecente(db.chatGeral));
   chatAtualizarBadge();
   renderListaConversas();
   showToast('✅ Tudo marcado como lido.');
@@ -20850,45 +20888,35 @@ function dmMarcarTudoLido() {
 
 function chatAtualizarBadge() {
   try {
-    if (!currentUser) {
-      const b = document.getElementById('chat-fab-badge');
-      if (b) b.style.display = 'none';
-      document.getElementById('chat-fab')?.classList.remove('has-unread');
-      return;
-    }
-    const seenTs   = parseInt(localStorage.getItem('chat_seen_geral') || '0', 10);
-    const geralNL  = (db.chatGeral || []).filter(m => m.criadoEm > seenTs && m.autorId !== currentUser?.id).length;
-    const total    = geralNL + (_dmNaoLidas || 0);
-    const badge    = document.getElementById('chat-fab-badge');
-    const fab      = document.getElementById('chat-fab');
-    if (badge) {
-      badge.style.display = total > 0 ? '' : 'none';
-      badge.textContent   = total > 9 ? '9+' : String(total);
-    }
-    if (fab) fab.classList.toggle('has-unread', total > 0);
+    // Ate o banco dizer o que ja foi lido, nao mostra numero: ele piscaria errado
+    const pronto = currentUser && _chatLidoServidor;
+    const geral  = pronto ? _chatGeralNaoLidas() : 0;
+    const dm     = pronto ? _dmRecontarNaoLidas() : 0;
+    const por = (id, n) => {
+      const el = document.getElementById(id);
+      if (!el) return;
+      el.style.display = n > 0 ? '' : 'none';
+      el.textContent   = n > 9 ? '9+' : String(n);
+    };
+    por('chat-fab-badge', geral + dm);
+    por('chat-badge-geral', geral);
+    por('chat-badge-dm', dm);
+    document.getElementById('chat-fab')?.classList.toggle('has-unread', geral + dm > 0);
   } catch(e) {}
-}
-
-// O carimbo de "li ate aqui" nao pode ser simplesmente agora: se um aparelho
-// com relogio adiantado gravar uma mensagem com data no futuro, ela ficaria
-// eternamente nao lida e o balao vermelho travaria — que foi exatamente o
-// sintoma relatado. Usamos o maior entre agora e a mensagem mais recente.
-function _tsVisto(msgs) {
-  const maior = (msgs || []).reduce((m, x) => Math.max(m, Number(x.criadoEm) || 0), 0);
-  return Math.max(Date.now(), maior + 1);
 }
 
 function chatMarcarVisto(tipo) {
   try {
     if (tipo === 'geral') {
-      localStorage.setItem('chat_seen_geral', _tsVisto(db.chatGeral));
-      chatAtualizarBadge();
+      _chatAnotarLido('geral', _chatMaisRecente(db.chatGeral));
     } else if (tipo === 'dm' && _chatDMAtivo) {
-      localStorage.setItem('dm_read_' + _chatDMAtivo.convId, _tsVisto(_chatDMMsgs));
-      _dmRecontarNaoLidas();
-      chatAtualizarBadge();
-      renderListaConversas();
+      // O aviso leva a hora de quem mandou, sempre um pouco depois da mensagem:
+      // vale o maior dos dois, sem depender do relogio deste aparelho.
+      const c = _chatDMAtivo.convId;
+      _chatAnotarLido(c, Math.max(_chatMaisRecente(_chatDMMsgs), Number(_dmInboxData[c]) || 0));
     }
+    chatAtualizarBadge();
+    if (tipo === 'dm') renderListaConversas();
   } catch(e) {}
 }
 
@@ -20921,7 +20949,7 @@ function renderListaConversas() {
   if (!el) return;
   const meuId = currentUser?.id;
   const listaTotal = db.usuarios || [];
-  const outros = listaTotal.filter(u => u.id !== meuId && u.ativo !== false);
+  const outros = _chatOutros();
   if (!outros.length) {
     const info = listaTotal.length === 0
       ? 'Carregando usuários… ⏳'
@@ -20946,9 +20974,7 @@ function renderListaConversas() {
     const isAtivo = _chatDMAtivo?.userId === u.id;
     const inicial = (u.nome || '?')[0].toUpperCase();
     const convId = _chatConvId(meuId, u.id);
-    const inboxTs = _dmInboxData[convId] || 0;
-    const seenTs  = parseInt(localStorage.getItem('dm_read_' + convId) || '0', 10);
-    const temNaoLida = !isAtivo && inboxTs > seenTs;
+    const temNaoLida = !isAtivo && _dmTemNaoLida(convId);
     // O id vai num data-attribute e o clique e tratado por delegacao: interpolar
     // o nome dentro de onclick="..." quebrava o JS em nomes com apostrofo
     // (Maria D'Avila) e deixava a conversa impossivel de abrir.
@@ -20982,6 +21008,8 @@ function chatEncerrarSessao() {
   _chatDMMsgs  = [];
   _dmInboxData = {};
   _dmNaoLidas  = 0;
+  _chatLido    = {};
+  _chatLidoServidor = null;
   _chatSubView = 'geral';
   try {
     fecharChatPanel();
@@ -21028,8 +21056,7 @@ function abrirChatDM(userId, nomeUsuario, papelUsuario) {
       const naBase = el ? (el.scrollHeight - el.scrollTop <= el.clientHeight + 60) : true;
       renderChatDM(naBase);
       // Só marca como lido se o painel estiver aberto — evita sumir o badge de não-lidas
-      const _panelAberto = document.getElementById('chat-panel')?.classList.contains('open');
-      if (_panelAberto) chatMarcarVisto('dm');
+      if (chatPainelAberto()) chatMarcarVisto('dm');
     }
   });
 
@@ -21075,8 +21102,8 @@ function toggleChatPanel() {
     panel.classList.add('open');
     overlay.classList.add('open');
     if (fab) fab.style.display = 'none';
-    chatSubView(_chatSubView);
-    chatMarcarVisto('geral');
+    // Abre onde esta a novidade; so conta como lido o que apareceu na tela
+    chatSubView(_dmNaoLidas && !_chatGeralNaoLidas() ? 'dm' : _chatSubView);
   }
 }
 
